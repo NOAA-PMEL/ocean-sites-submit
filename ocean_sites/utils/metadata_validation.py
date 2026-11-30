@@ -1310,37 +1310,58 @@ def _flag_data_values_problems(variables: list[dict]) -> list[Problem]:
     return problems
 
 def _sensor_attribute_problems(name: str, var: dict) -> list[Problem]:
-    extra_attrs = var.get("extra_attrs") if isinstance(var.get("extra_attrs"), dict) else {}
+    raw_extra = var.get("extra_attrs")
+    extra_attrs = raw_extra if isinstance(raw_extra, dict) else {}
 
     problems = []
     for field, valid_options in (
         ("sensor_mount", _SENSOR_MOUNT_VALUES),
         ("sensor_orientation", _SENSOR_ORIENTATION_VALUES),
     ):
-        if field not in extra_attrs:
+        value = extra_attrs.get(field)
+        if value is None:
             continue
-
-        value = extra_attrs[field]
         if isinstance(value, bytes):
             value = value.decode(errors="replace")
-        if isinstance(value, str):
-            value = value.strip()
-            if not value:
-                continue
-            if value in valid_options:
-                continue
-        elif value is None:
-            continue
 
-        problems.append(Problem(
-            scope=VARIABLE,
-            var_name=name,
-            field=field,
-            severity=WARNING,
-            message=f"{field} should be one of: {', '.join(valid_options)}.",
-            invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
-            valid_options=list(valid_options),
-        ))
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                continue
+
+            tokens = [tok.strip() for tok in stripped.split(",")]
+            if any(not tok for tok in tokens):
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field=field,
+                    severity=WARNING,
+                    message=f"{field} contains an empty entry in its comma-separated list.",
+                    invalid_value=value,
+                    valid_options=list(valid_options),
+                    field_part="value",
+                ))
+                continue
+
+            invalid_tokens = list(dict.fromkeys(tok for tok in tokens if tok not in valid_options))
+            if not invalid_tokens:
+                continue
+
+            bad_str = ", ".join(repr(tok) for tok in invalid_tokens)
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"Invalid {field} value(s): {bad_str}. "
+                    f"Each entry should be one of: {', '.join(valid_options)}."
+                ),
+                invalid_value=", ".join(invalid_tokens),
+                valid_options=list(valid_options),
+                field_part="value",
+            ))
+            continue
 
     if "instrument" in extra_attrs:
         inst_raw = extra_attrs["instrument"]
@@ -1370,6 +1391,34 @@ def _sensor_attribute_problems(name: str, var: dict) -> list[Problem]:
     if _SEAVOX_L22_ATTR_RE.search(name):
         for val in (var.get("observed_values") or []):
             problems.extend(_validate_l22_value(name, "observed_values", val, field_part=None))
+
+    # 3. Check that multi-value sensor_* comma-separated lists have matching lengths
+    multi_counts: dict[str, int] = {}
+    for field, raw_val in extra_attrs.items():
+        if not _SENSOR_ATTR_RE.match(field) or re.compile(r"^sensor_(?:comment|description|notes?)$", re.IGNORECASE).match(field):
+            continue
+        if isinstance(raw_val, bytes):
+            raw_val = raw_val.decode(errors="replace")
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            continue
+        tokens = [tok.strip() for tok in raw_val.split(",") if tok.strip()]
+        if len(tokens) > 1:
+            multi_counts[field] = len(tokens)
+
+    if len(set(multi_counts.values())) > 1:
+        summary = ", ".join(f"{k} ({n})" for k, n in multi_counts.items())
+        for field in multi_counts:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"Multi-sensor comma-separated lists have mismatched lengths: {summary}. "
+                    "Each multi-value sensor_* attribute should have one entry per sensor (or a single shared value)."
+                ),
+                field_part="value",
+            ))
 
     return problems
 
