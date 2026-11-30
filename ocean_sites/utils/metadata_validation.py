@@ -1831,14 +1831,39 @@ def _attribute_name_problems(
 
     return problems
 
+def _is_temperature_variable(name: str, var: dict) -> bool:
+    if var.get("var_type") in {"qc", "dm", "instrument", "coordinate"}:
+        return False
+
+    for attr in ("standard_name", "long_name"):
+        val = var.get(attr)
+        if isinstance(val, str) and "temperature" in val.strip().lower():
+            return True
+
+    if _OCEANSITES_PARAMETER_MAP.get(str(name).strip().upper(), "").endswith("temperature") or (
+        "temperature" in _OCEANSITES_PARAMETER_MAP.get(str(name).strip().upper(), "")
+    ):
+        return True
+
+    units = var.get("units")
+    if isinstance(units, str) and units.strip():
+        try:
+            u = Unit(units.strip())
+            # Excludes dimensionless '1' while catching degree_C, degC, K, degree_F, etc.
+            if u.is_convertible(Unit("K")):
+                return True
+        except ValueError:
+            pass
+
+    return False
+
 def _temperature_units_metadata_problems(name: str, var: dict) -> list[Problem]:
     """
     CF §3.1.2 (v1.11+): variables with a temperature standard_name should define
     `units_metadata` as one of 'temperature: on_scale', 'temperature: difference',
     or 'temperature: unknown'.
     """
-    standard_name = var.get("standard_name")
-    if not isinstance(standard_name, str) or "temperature" not in standard_name.strip().lower():
+    if not _is_temperature_variable(name, var):
         return []
 
     extra_attrs = var.get("extra_attrs")
@@ -1856,7 +1881,7 @@ def _temperature_units_metadata_problems(name: str, var: dict) -> list[Problem]:
             field="units_metadata",
             severity=WARNING,
             message=(
-                f"Variable '{name}' has a temperature-related standard_name and should "
+                f"Variable '{name}' represents a temperature quantity and should "
                 f"include a 'units_metadata' attribute set to one of: "
                 f"{', '.join(repr(v) for v in _UNITS_METADATA_TEMPERATURE_VALUES)}."
             ),
