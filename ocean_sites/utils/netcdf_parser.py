@@ -207,6 +207,8 @@ class OceanSitesNetcdfParser:
                     or "flag_meanings" in var.attrs
                 ):
                     var_info[self.OBSERVED_VALUES] = self._extract_unique_flag_values(var)
+                elif self._SEAVOX_L22_VAR_RE.search(name):
+                    var_info[self.OBSERVED_VALUES] = self._extract_unique_string_values(var)
 
                 variables.append(var_info)
         except Exception as e:
@@ -295,6 +297,7 @@ class OceanSitesNetcdfParser:
         )
 
     _FILL_ATTR_RE = re.compile(r"^_?fill_?value$|^missing_?value$", re.IGNORECASE)
+    _SEAVOX_L22_VAR_RE = re.compile(r"(?:^|_)seavox_l22_code$", re.IGNORECASE)
 
     @classmethod
     def _extract_unique_flag_values(cls, var) -> list:
@@ -335,3 +338,37 @@ class OceanSitesNetcdfParser:
             else:
                 result.append(str(val))
         return result
+
+    @classmethod
+    def _extract_unique_string_values(cls, var) -> list[str]:
+        """Return unique non-empty, non-fill strings from a char ('S1') or string xarray DataArray."""
+        raw = np.asarray(var.values)
+        if raw.size == 0:
+            return []
+
+        # Classic NetCDF char arrays (e.g. shape (n_inst, strlen) or (strlen,), dtype='|S1')
+        if raw.dtype.kind == "S" and raw.dtype.itemsize == 1 and raw.ndim >= 1:
+            raw = nc.chartostring(raw)
+
+        fill_strings = set()
+        for key, raw_fill in var.attrs.items():
+            if cls._FILL_ATTR_RE.match(str(key)) and raw_fill is not None:
+                fv = (
+                    raw_fill.decode("utf-8", errors="replace")
+                    if isinstance(raw_fill, (bytes, np.bytes_))
+                    else str(raw_fill)
+                )
+                fill_strings.add(fv.replace("\x00", "").strip())
+
+        seen = set()
+        values = []
+        for item in np.atleast_1d(raw).ravel().tolist():
+            if isinstance(item, (bytes, np.bytes_)):
+                item = item.decode("utf-8", errors="replace")
+            if not isinstance(item, str):
+                continue
+            cleaned = item.replace("\x00", "").strip()
+            if cleaned and cleaned not in fill_strings and cleaned not in seen:
+                seen.add(cleaned)
+                values.append(cleaned)
+        return values

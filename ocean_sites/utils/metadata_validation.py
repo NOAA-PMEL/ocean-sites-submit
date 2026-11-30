@@ -153,6 +153,10 @@ _SEAVOX_ATTRIBUTE_VOCABULARIES = {
     VARIABLE: (),
 }
 
+_SEAVOX_L22_ATTR_RE = re.compile(r"(?:^|_)seavox_l22_code$", re.IGNORECASE)
+_SENSOR_ATTR_RE = re.compile(r"^sensor_")
+_L22_ID_RE = re.compile(r"^[A-Z0-9]+$")
+
 _QC_FLAG_VALUES = ("0", "1", "2", "3", "4", "7", "8", "9")
 _QC_FLAG_MEANINGS = (
     "unknown",
@@ -632,6 +636,8 @@ def validate_metadata(current: dict, original: dict = None) -> list:
     for p in _ancillary_reference_problems(variables):
         add(p)
     for p in _missing_ancillary_reference_problems(variables):
+        add(p)
+    for p in _instrument_reference_problems(variables):
         add(p)
     for p in _coordinate_attribute_problems(variables):
         add(p)
@@ -1304,9 +1310,7 @@ def _flag_data_values_problems(variables: list[dict]) -> list[Problem]:
     return problems
 
 def _sensor_attribute_problems(name: str, var: dict) -> list[Problem]:
-    extra_attrs = var.get("extra_attrs")
-    if not isinstance(extra_attrs, dict):
-        return []
+    extra_attrs = var.get("extra_attrs") if isinstance(var.get("extra_attrs"), dict) else {}
 
     problems = []
     for field, valid_options in (
@@ -1337,6 +1341,252 @@ def _sensor_attribute_problems(name: str, var: dict) -> list[Problem]:
             invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
             valid_options=list(valid_options),
         ))
+
+    if "instrument" in extra_attrs:
+        inst_raw = extra_attrs["instrument"]
+        if isinstance(inst_raw, bytes):
+            inst_raw = inst_raw.decode(errors="replace")
+        if isinstance(inst_raw, str) and inst_raw.strip():
+            inline_sensor_attrs = sorted(k for k in extra_attrs if _SENSOR_ATTR_RE.match(k))
+            if inline_sensor_attrs:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="instrument",
+                    severity=WARNING,
+                    message=(
+                        f"Variable '{name}' defines both 'instrument' and inline sensor attribute(s) "
+                        f"({', '.join(inline_sensor_attrs)}). Per OceanSITES §2.4 / §5.3, place "
+                        "sensor_* metadata on the referenced umbrella instrument variable rather than duplicating inline."
+                    ),
+                    field_part="key",
+                ))
+
+    # 1. Attribute-level L22 codes (e.g. sensor_SeaVoX_L22_code)
+    for attr_name in (k for k in extra_attrs if _SEAVOX_L22_ATTR_RE.search(k)):
+        problems.extend(_validate_l22_value(name, attr_name, extra_attrs[attr_name], field_part="value"))
+
+    # 2. Data-level L22 codes on umbrella ancillary variables (e.g. INST_SeaVoX_L22_code)
+    if _SEAVOX_L22_ATTR_RE.search(name):
+        for val in (var.get("observed_values") or []):
+            problems.extend(_validate_l22_value(name, "observed_values", val, field_part=None))
+
+    return problems
+
+def _validate_l22_value(
+    var_name: str,
+    field: str,
+    raw_l22,
+    field_part: str = "value",
+) -> list[Problem]:
+    """Validate a single or comma-separated SeaVoX L22 code string."""
+    if isinstance(raw_l22, bytes):
+        raw_l22 = raw_l22.decode(errors="replace")
+
+    link_text = "SeaVoX Device Catalogue (L22) vocabulary"
+    link_url = _seavox_collection_url("L22")
+
+    if raw_l22 is None or (isinstance(raw_l22, str) and not raw_l22.strip()):
+        return []
+
+    if not isinstance(raw_l22, str):
+        return [Problem(
+            scope=VARIABLE,
+            var_name=var_name,
+            field=field,
+            severity=WARNING,
+            message=f"{field} must be a string containing one or more comma-separated L22 codes.",
+            invalid_value=raw_l22 if isinstance(raw_l22, (int, float, bool)) else None,
+            link_text=link_text,
+            link_url=link_url,
+            field_part=field_part,
+        )]
+
+    tokens = [tok.strip() for tok in raw_l22.split(",")]
+    if any(not tok for tok in tokens):
+        return [Problem(
+            scope=VARIABLE,
+            var_name=var_name,
+            field=field,
+            severity=WARNING,
+            message=f"{field} contains an empty entry in its comma-separated list.",
+            invalid_value=raw_l22,
+            link_text=link_text,
+            link_url=link_url,
+            field_part=field_part,
+        )]
+
+    valid_l22_ids, vocab_notice = _get_seavox_preferred_labels("L22")
+    if valid_l22_ids is None:
+        return [Problem(
+            scope=VARIABLE,
+            var_name=var_name,
+            field=field,
+            severity=WARNING,
+            message=f"Could not check {field} against the {link_text}. {vocab_notice or ''}".strip(),
+            invalid_value=raw_l22,
+            link_text=link_text,
+            link_url=link_url,
+            field_part=field_part,
+        )]
+
+    problems = []
+    for raw_code in tokens:
+        code = _normalize_l22_id(raw_code)
+        if not code or not _L22_ID_RE.match(code):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"Invalid SeaVoX L22 code '{raw_code}'. Expected an L22 ID "
+                    "(e.g. 'TOOL0022' or 'SDN:L22::TOOL0022')."
+                ),
+                invalid_value=raw_code,
+                link_text=link_text,
+                link_url=link_url,
+                field_part=field_part,
+            ))
+        elif code not in valid_l22_ids:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field=field,
+                severity=WARNING,
+                message=f"SeaVoX L22 code '{code}' was not found in the active {link_text}.",
+                invalid_value=code,
+                link_text=link_text,
+                link_url=link_url,
+                field_part=field_part,
+            ))
+    return problems
+
+def _instrument_reference_problems(variables: list[dict]) -> list[Problem]:
+    """Verify <PARAM>:instrument references existing variable(s) in the file (OceanSITES §2.4, §5.3)."""
+    vars_by_name = {
+        var.get("name"): var
+        for var in variables
+        if isinstance(var.get("name"), str) and var.get("name").strip()
+    }
+    referenced_umbrellas: set[str] = set()
+    problems: list[Problem] = []
+
+    for var in variables:
+        extra_attrs = var.get("extra_attrs")
+        if not isinstance(extra_attrs, dict) or "instrument" not in extra_attrs:
+            continue
+
+        var_name = var.get("name") or "(unnamed)"
+        raw_val = extra_attrs["instrument"]
+        if hasattr(raw_val, "tolist"):
+            raw_val = raw_val.tolist()
+        if isinstance(raw_val, bytes):
+            raw_val = raw_val.decode(errors="replace")
+
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            continue
+
+        values = raw_val if isinstance(raw_val, (list, tuple)) else [raw_val]
+        targets = []
+        for item in values:
+            if isinstance(item, bytes):
+                item = item.decode(errors="replace")
+            if not isinstance(item, str):
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=var_name,
+                    field="instrument",
+                    severity=ERROR,
+                    message="instrument attribute must name an umbrella instrument variable in the file.",
+                    invalid_value=item if isinstance(item, (int, float, bool)) else None,
+                    field_part="value",
+                ))
+                targets = []
+                break
+            targets.extend(item.replace(",", " ").split())
+
+        if not targets:
+            continue
+
+        if var_name in targets:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="instrument",
+                severity=ERROR,
+                message=f"Variable '{var_name}' cannot reference itself in 'instrument'.",
+                invalid_value=var_name,
+                field_part="value",
+            ))
+
+        referenced_umbrellas.update(t for t in targets if t in vars_by_name and t != var_name)
+
+        missing = list(dict.fromkeys(t for t in targets if t not in vars_by_name))
+        if missing:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="instrument",
+                severity=ERROR,
+                message=(
+                    f"Referenced instrument variable(s) not found in file: {', '.join(missing)} "
+                    "(OceanSITES §2.4)."
+                ),
+                invalid_value=", ".join(missing),
+                field_part="value",
+            ))
+
+    # Map each ancillary variable of an umbrella instrument back to its umbrella (e.g. INST_MFGR -> INST)
+    ancillary_to_umbrella: dict[str, str] = {}
+    for umbrella_name in referenced_umbrellas:
+        umbrella_var = vars_by_name.get(umbrella_name)
+        if not umbrella_var:
+            continue
+        umbrella_extra = umbrella_var.get("extra_attrs") or {}
+        raw_anc = umbrella_var.get("ancillary_variables") or umbrella_extra.get("ancillary_variables")
+        if isinstance(raw_anc, bytes):
+            raw_anc = raw_anc.decode(errors="replace")
+        if isinstance(raw_anc, str) and raw_anc.strip():
+            for anc_name in raw_anc.replace(",", " ").split():
+                ancillary_to_umbrella.setdefault(anc_name, umbrella_name)
+
+            # Warn if the umbrella variable itself also defines inline sensor_* attributes
+            if isinstance(umbrella_extra, dict):
+                for attr_name in sorted(k for k in umbrella_extra if _SENSOR_ATTR_RE.match(k)):
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=umbrella_name,
+                        field=attr_name,
+                        severity=WARNING,
+                        message=(
+                            f"'{umbrella_name}' is an umbrella instrument variable with ancillary_variables. "
+                            f"Adding '{attr_name}' mixes inline sensor_* attributes with the umbrella "
+                            "instrument method (OceanSITES §5.3)."
+                        ),
+                        field_part="key",
+                    ))
+
+    # Warn if an umbrella's ancillary instrument variable also defines inline sensor_* attributes
+    for anc_name, umbrella_name in ancillary_to_umbrella.items():
+        anc_var = vars_by_name.get(anc_name)
+        extra_attrs = (anc_var or {}).get("extra_attrs")
+        if not isinstance(extra_attrs, dict):
+            continue
+
+        for attr_name in sorted(k for k in extra_attrs if _SENSOR_ATTR_RE.match(k)):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=anc_name,
+                field=attr_name,
+                severity=WARNING,
+                message=(
+                    f"'{anc_name}' is referenced as an ancillary variable of umbrella instrument "
+                    f"'{umbrella_name}'. Adding '{attr_name}' mixes inline sensor_* attributes "
+                    "with the umbrella instrument method (OceanSITES §5.3)."
+                ),
+                field_part="key",
+            ))
 
     return problems
 
@@ -1650,6 +1900,10 @@ def _seavox_collection_url(collection_id: str) -> str:
 
 _SEAVOX_CACHE = {}
 
+def _normalize_l22_id(raw_code: str) -> str:
+    """Extract uppercase L22 ID (e.g. 'TOOL0022') from bare IDs, SDN URNs, or NERC URIs."""
+    return raw_code.strip().rstrip("/").upper().rsplit("/", 1)[-1].split("::")[-1]
+
 def _get_seavox_preferred_labels(collection_id: str) -> tuple[frozenset[str] | None, str | None]:
     global _SEAVOX_CACHE
     collection_id = collection_id.upper()
@@ -1665,6 +1919,15 @@ def _get_seavox_preferred_labels(collection_id: str) -> tuple[frozenset[str] | N
         
         with open(json_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
+
+        # Slimmed L22 format is {L22_ID: prefLabel}; return the IDs directly for L22
+        if collection_id == "L22" and isinstance(data, dict) and "@graph" not in data:
+            ids = {_normalize_l22_id(k) for k in data if isinstance(k, str) and k.strip()}
+            if not ids:
+                return None, f"Local SeaVoX {collection_id} file contains no valid IDs."
+            frozen_ids = frozenset(ids)
+            _SEAVOX_CACHE[collection_id] = frozen_ids
+            return frozen_ids, None
             
         labels = set()
         
