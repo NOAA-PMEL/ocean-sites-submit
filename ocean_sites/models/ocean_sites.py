@@ -315,6 +315,7 @@ class VarType(str, enum.Enum):
     QC = "qc"
     DM = "dm"
     UNCERTAINTY = "uncertainty"
+    INSTRUMENT = "instrument"
     
     @property
     def label(self):
@@ -323,7 +324,8 @@ class VarType(str, enum.Enum):
             "coordinate": "Coordinate Variable",
             "qc": "QC Variable",
             "dm": "DM Variable",
-            "uncertainty": "Uncertainty Variable"
+            "uncertainty": "Uncertainty Variable",
+            "instrument": "Instrument"
         }
         return labels[self.value]
 
@@ -465,6 +467,11 @@ class NetcdfUncertaintyVariableSchema(NetcdfVariableBaseSchema):
     var_type: VarType = VarType.UNCERTAINTY
     units: str
     fill_value: float
+
+class NetcdfInstrumentVariableSchema(NetcdfVariableBaseSchema):
+    """Relaxed schema for OceanSITES §5.3 umbrella and ancillary instrument variables."""
+    var_type: VarType = VarType.INSTRUMENT
+    long_name: Optional[str] = None
 
 class OceanSitesOadsMetadataSchema(OadsMetadataSchema):
     netcdf_global_attributes: Optional[list[NetcdfGlobalAttributesSchema]] = []

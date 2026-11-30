@@ -24,7 +24,8 @@ _VAR_TYPE_COLORS = {
     'coordinate': '#38d9a9',
     'qc': '#f7b44f',
     'dm': '#63a6ff',
-    'uncertainty': '#d58aff'
+    'uncertainty': '#d58aff',
+    'instrument': '#ff7b72'
 }
 _VAR_TYPE_LABLES = {
     'all': 'total',
@@ -32,7 +33,8 @@ _VAR_TYPE_LABLES = {
     'coordinate': 'coordinate',
     'qc': 'QC',
     'dm': 'DM',
-    'uncertainty': 'uncertainty'
+    'uncertainty': 'uncertainty',
+    'instrument': 'instrument'
 }
 _EXTRA_SECTION_FIELDS = {'ancillary_variables', 'units_metadata'}
 

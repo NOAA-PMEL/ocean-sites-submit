@@ -3,7 +3,7 @@ import re
 import numpy as np
 import netCDF4 as nc
 from portal_core.utils import app_logger as log
-from ocean_sites.utils.variable_types import infer_special_variable_type
+from ocean_sites.utils.variable_types import infer_special_variable_type, collect_instrument_variable_names
 
 class OceanSitesNetcdfParser:
 
@@ -36,6 +36,7 @@ class OceanSitesNetcdfParser:
     QC = "qc"
     DM = "dm"
     UNCERTAINTY = "uncertainty"
+    INSTRUMENT = "instrument"
     
     # SQL Alchemy NetcdfVariable fields
     NAME = "name" # also for dimension table
@@ -223,6 +224,22 @@ class OceanSitesNetcdfParser:
                 variables.append(var_info)
         except Exception as e:
             log.error(f"An unexpected error occurred while reading netcdf data/qc variables: {e}")
+
+        instrument_var_names = collect_instrument_variable_names(variables)
+        for var_info in variables:
+            if var_info.get(self.NAME) in instrument_var_names and var_info.get(self.VAR_TYPE) == self.DATA:
+                var_info[self.VAR_TYPE] = self.INSTRUMENT
+                extra = var_info.setdefault(self.EXTRA_ATTRS, {})
+                if "long_name" in extra and "long_name" not in var_info:
+                    var_info["long_name"] = extra.pop("long_name")
+                for key, attr_name in (
+                    (self.UNITS, "units"),
+                    (self.FILL_VALUE, "_FillValue"),
+                    (self.COORDINATES, "coordinates"),
+                ):
+                    val = var_info.pop(key, None)
+                    if val is not None and attr_name not in extra:
+                        extra[attr_name] = val
         
         return variables
 
@@ -289,6 +306,8 @@ class OceanSitesNetcdfParser:
                 required_dict[self.UNITS] = attribute_dict.pop("units")
             if "_FillValue" in attribute_dict:
                 required_dict[self.FILL_VALUE] = attribute_dict.pop("_FillValue")
+        elif var_type == "instrument":
+            pass
 
 
         return attribute_dict, required_dict

@@ -49,12 +49,15 @@ from ocean_sites.models import (
     NetcdfCoordinateVariableSchema,
     NetcdfQCVariableSchema,
     NetcdfDMVariableSchema,
-    NetcdfUncertaintyVariableSchema
+    NetcdfUncertaintyVariableSchema,
+    NetcdfInstrumentVariableSchema,
 )
 from ocean_sites.utils.metadata_diff import (
     _coerce_enum,
     GLOBAL_ATTR_ENUM_FIELDS,
 )
+from ocean_sites.utils.variable_types import collect_instrument_variable_names
+
 
 # --------------------------------------------------------------
 # Contants
@@ -70,7 +73,8 @@ _SCHEMA_BY_VAR_TYPE = {
     "coordinate": NetcdfCoordinateVariableSchema,
     "qc": NetcdfQCVariableSchema,
     "dm": NetcdfDMVariableSchema,
-    "uncertainty": NetcdfUncertaintyVariableSchema
+    "uncertainty": NetcdfUncertaintyVariableSchema,
+    "instrument": NetcdfInstrumentVariableSchema,
 }
 
 _ISO8601_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
@@ -625,7 +629,14 @@ def validate_metadata(current: dict, original: dict = None) -> list:
     ):
         add(p)
 
-    variables = current.get("variables") or []
+    raw_variables = current.get("variables") or []
+    instrument_var_names = collect_instrument_variable_names(raw_variables)
+    variables = []
+    for var in raw_variables:
+        if isinstance(var, dict) and var.get("name") in instrument_var_names and var.get("var_type") == "data":
+            variables.append({**var, "var_type": "instrument"})
+        else:
+            variables.append(var)
     for var in variables:
         for p in _validate_variable(var):
             add(p)

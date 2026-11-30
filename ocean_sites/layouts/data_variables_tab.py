@@ -143,14 +143,17 @@ def _var_type_badge(var_type: str):
         'dm': {
             'color': '#63a6ff', 'background': 'rgba(99,166,255,.08)', 'border': '1px solid rgba(99,166,255,.12)'},
         'uncertainty': {
-            'color': '#d58aff', 'background': 'rgba(213,138,255,.08)', 'border': '1px solid rgba(213,138,255,.12)'}
+            'color': '#d58aff', 'background': 'rgba(213,138,255,.08)', 'border': '1px solid rgba(213,138,255,.12)'},
+        'instrument': {
+            'color': '#ff7b72', 'background': 'rgba(255,123,114,.08)', 'border': '1px solid rgba(255,123,114,.12)'}
     }
     labels = {
         'data': 'Data',
         'coordinate': 'Coord',
         'qc': 'QC',
         'dm': 'DM',
-        'uncertainty': 'Uncertainty'
+        'uncertainty': 'Uncertainty',
+        'instrument': 'Instrument'
     }
     s = styles.get(var_type, {})
     return html.Span(
@@ -394,6 +397,10 @@ def _attr_inputs_for_type(uid: str, var_type: str, attributes: dict):
             _field('Long name', _inp({'type': 'nc-var-long-name', 'index': uid}, 'Descriptive name', 'long_name'), field_key='long_name'),
             _field('Units', _inp({'type': 'nc-var-units', 'index': uid}, 'Must match the paired data variable', 'units'), field_key='units'),
             _field('Fill value', _inp({'type': 'nc-var-fill-value', 'index': uid}, 'NetCDF Float fill value', 'fill_value', monospace=True), field_key='fill_value'),
+        ]
+    elif var_type == 'instrument':
+        return [
+            _field('Long name', _inp({'type': 'nc-var-long-name', 'index': uid}, 'Descriptive name', 'long_name'), span=3, field_key='long_name'),
         ]
 
     # Fallback - render all attributes as generic inputs
