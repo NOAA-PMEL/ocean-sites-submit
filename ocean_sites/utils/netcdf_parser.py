@@ -135,11 +135,21 @@ class OceanSitesNetcdfParser:
 
         # Add required global attributes that exist to the global_info dict
         global_info = {}
+            
         try:
             for required_attr in required_global_attrs:
                 if required_attr in global_attrs:
                     global_info[required_attr] = global_attrs.get(required_attr)
                     global_attrs.pop(required_attr)
+
+            #special handling for format version if not a string
+            fv = global_info.get(self.FORMAT_VERSION)
+            if isinstance(fv, (int, float, np.number)) and not isinstance(fv, (bool, np.bool_)):
+                global_info[self.FORMAT_VERSION] = f"{float(fv):g}"
+            elif isinstance(fv, (bytes, np.bytes_)):
+                global_info[self.FORMAT_VERSION] = fv.decode("utf-8", errors="replace").strip("\x00 ")
+            elif isinstance(fv, str):
+                global_info[self.FORMAT_VERSION] = fv.strip("\x00 ")
 
             # Add additional/optional attributes
             global_info[self.EXTRA_GLOBAL_ATTRS] = global_attrs

@@ -1,3 +1,4 @@
+import numpy as np
 from ocean_sites.models import (
     DataMode, 
     DataType, 
@@ -68,10 +69,16 @@ def _coerce_enum(value, enum_cls):
     Return the matching enum member for 'value', or None if it doesn't match
     any valid value/name on 'enum_cls'.
     """
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, np.bool_)):
         return None
-    if isinstance(value, (int, float)):
-        value = f"{value:g}"
+    if isinstance(value, np.ndarray) and value.size == 1:
+        value = value.item()
+    if isinstance(value, (bytes, np.bytes_)):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, (int, float, np.number)) and not isinstance(value, (bool, np.bool_)):
+        value = f"{float(value):g}"
+    if isinstance(value, str):
+        value = value.replace("\x00", "").strip()
     try:
         return enum_cls(value)  # matches .value e.g. "R", "1.4"
     except (ValueError, TypeError):
