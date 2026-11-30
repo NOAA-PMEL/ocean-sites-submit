@@ -145,7 +145,7 @@ def _var_type_badge(var_type: str):
         'uncertainty': {
             'color': '#d58aff', 'background': 'rgba(213,138,255,.08)', 'border': '1px solid rgba(213,138,255,.12)'},
         'instrument': {
-            'color': '#ff7b72', 'background': 'rgba(255,123,114,.08)', 'border': '1px solid rgba(255,123,114,.12)'}
+            'color': '#cbd5e1', 'background': 'rgba(203,213,225,.08)', 'border': '1px solid rgba(203,213,225,.15)'}
     }
     labels = {
         'data': 'Data',
@@ -895,6 +895,7 @@ def create_tab_content():
                                 ('QC', 'qc'),
                                 ('DM', 'dm'),
                                 ('Uncertainty', 'uncertainty'),
+                                ('Instrument', 'instrument'),
                             ]
                         ]
                     ),

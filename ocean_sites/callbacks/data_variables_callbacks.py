@@ -25,7 +25,7 @@ _VAR_TYPE_COLORS = {
     'qc': '#f7b44f',
     'dm': '#63a6ff',
     'uncertainty': '#d58aff',
-    'instrument': '#ff7b72'
+    'instrument': '#cbd5e1'
 }
 _VAR_TYPE_LABLES = {
     'all': 'total',
