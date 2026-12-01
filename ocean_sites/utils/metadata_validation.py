@@ -238,6 +238,11 @@ _PROCESSING_LEVEL_VALUES = (
 _DM_FLAG_VALUES = ("R", "P", "D", "M")
 _DM_FLAG_MEANINGS = ("real-time", "provisional", "delayed-mode", "mixed")
 
+_FLAG_SPECS = {
+    "qc": ("QC", dict(zip(_QC_FLAG_VALUES, _QC_FLAG_MEANINGS)), _QC_FLAG_VALUES),
+    "dm": ("DM", dict(zip(_DM_FLAG_VALUES, _DM_FLAG_MEANINGS)), _DM_FLAG_VALUES[:3]),
+}
+
 _HORIZONTAL_COORDINATE_REFERENCE_FRAME = "urn:ogc:def:crs:EPSG::4326"
 _VERTICAL_COORDINATE_REFERENCE_FRAMES = {
     "down": "urn:ogc:def:crs:EPSG::5831",
@@ -903,36 +908,52 @@ def _validate_variable(var: dict) -> list:
     if var_type != "coordinate":
         problems.extend(_sensor_attribute_problems(name, cleaned_var))
         
-    if var_type in ("qc", "dm"):
-        flag_values = tuple(
-            token
-            for value in (cleaned_var.get("flag_values") or "").split(",")
-            for token in value.split()
-        )
-        flag_meanings = tuple((cleaned_var.get("flag_meanings") or "").split())
-        expected_values, expected_meanings = (
-            (_QC_FLAG_VALUES, _QC_FLAG_MEANINGS)
-            if var_type == "qc"
-            else (_DM_FLAG_VALUES, _DM_FLAG_MEANINGS)
-        )
-        if (
-            flag_values
-            and flag_meanings
-            and (flag_values != expected_values or flag_meanings != expected_meanings)
-        ):
-            label = "QC" if var_type == "qc" else "DM"
-            problems.append(Problem(
-                scope=VARIABLE,
-                var_name=name,
-                field="flag_values",
-                severity=WARNING,
-                message=(
-                    f"{label} flag values and meanings must match the required mapping: "
-                    f"{', '.join(expected_values)} maps in order to "
-                    f"{' '.join(expected_meanings)}."
-                ),
-                also_fields=("flag_meanings",),
-            ))
+    if var_type in _FLAG_SPECS:
+        vals = tuple(t for v in (cleaned_var.get("flag_values") or "").split(",") for t in v.split())
+        means = tuple((cleaned_var.get("flag_meanings") or "").split())
+
+        if vals and means:
+            label, expected, required = _FLAG_SPECS[var_type]
+            counts = Counter(vals)  # preserves insertion order and gives O(1) lookups
+
+            extra = [v for v in counts if v not in expected]
+            dups = [v for v, c in counts.items() if c > 1]
+            missing = [v for v in required if v not in counts]
+            len_mismatch = len(vals) != len(means)
+
+            parts = []
+            if extra:
+                extra_str = ", ".join(f'"{v}"' for v in extra)
+                parts.append(f"Unexpected {label} flag_values: {extra_str}.")
+            if dups:
+                dups_str = ", ".join(f'"{v}"' for v in dups)
+                parts.append(f"Duplicate {label} flag_values: {dups_str}.")
+            if missing:
+                missing_str = ", ".join(f'"{v}" ("{expected[v]}")' for v in missing)
+                parts.append(f"Missing required {label} flag(s): {missing_str}.")
+            if len_mismatch:
+                parts.append(
+                    f"{label} flag_values ({len(vals)}) and flag_meanings ({len(means)}) must have the same count."
+                )
+            elif bad := [
+                f'"{v}" should map to "{expected[v]}" not "{m}"'
+                for v, m in zip(vals, means)
+                if v in expected and expected[v] != m
+            ]:
+                parts.append(f"{', '.join(bad)}.")
+
+            if parts:
+                vals_ok = not (extra or dups or missing or len_mismatch)
+                order_only = vals_ok and set(means) == {expected[v] for v in vals}
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="flag_meanings" if vals_ok else "flag_values",
+                    severity=WARNING,
+                    message=" ".join(parts),
+                    valid_options=[" ".join(expected[v] for v in vals)] if vals_ok else None,
+                    also_fields=("flag_values",) if order_only else (() if vals_ok else ("flag_meanings",)),
+                ))
             
     if var_type == "qc":
         raw_dtype = _blank_to_none(cleaned_var.get("dtype"))
