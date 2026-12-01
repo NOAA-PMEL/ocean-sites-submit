@@ -49,12 +49,15 @@ from ocean_sites.models import (
     NetcdfCoordinateVariableSchema,
     NetcdfQCVariableSchema,
     NetcdfDMVariableSchema,
-    NetcdfUncertaintyVariableSchema
+    NetcdfUncertaintyVariableSchema,
+    NetcdfInstrumentVariableSchema,
 )
 from ocean_sites.utils.metadata_diff import (
     _coerce_enum,
     GLOBAL_ATTR_ENUM_FIELDS,
 )
+from ocean_sites.utils.variable_types import collect_instrument_variable_names
+
 
 # --------------------------------------------------------------
 # Contants
@@ -70,15 +73,27 @@ _SCHEMA_BY_VAR_TYPE = {
     "coordinate": NetcdfCoordinateVariableSchema,
     "qc": NetcdfQCVariableSchema,
     "dm": NetcdfDMVariableSchema,
-    "uncertainty": NetcdfUncertaintyVariableSchema
+    "uncertainty": NetcdfUncertaintyVariableSchema,
+    "instrument": NetcdfInstrumentVariableSchema,
 }
 
 _ISO8601_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
 _ISO8601_DURATION_RE = re.compile(
     r"^P(?!T?$)(\d+Y)?(\d+M)?(\d+D)?(T(?!$)(\d+H)?(\d+M)?(\d+(?:\.\d+)?S)?)?$"
 )
-_EXTRA_ISO_UTC_FIELDS = {"date_modified", "date_issued"}
+_OCEANSITES_TIME_UNITS_RE = re.compile(
+    r"^(?P<unit>[A-Za-z_]+)\s+since\s+(?P<epoch>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)$"
+)
+_EXTRA_ISO_UTC_FIELDS = {"date_modified", "date_issued", "platform_deployment_date", "platform_recovery_date",}
 _EXTRA_ISO_DURATION_FIELDS = {"time_coverage_duration", "time_coverage_resolution"}
+_VARIABLE_ISO_UTC_FIELDS = {"sensor_data_start_date", "sensor_data_end_date"}
+
+_FIXED_TIME_UNITS = {
+    "s", "sec", "secs", "second", "seconds",
+    "min", "mins", "minute", "minutes",
+    "h", "hr", "hrs", "hour", "hours",
+    "d", "day", "days",
+}
 
 _OCEANSITES_PARAMETER_MAP = {
     "AIRT": "air_temperature",
@@ -152,6 +167,10 @@ _SEAVOX_ATTRIBUTE_VOCABULARIES = {
     ),
     VARIABLE: (),
 }
+
+_SEAVOX_L22_ATTR_RE = re.compile(r"(?:^|_)seavox_l22_code$", re.IGNORECASE)
+_SENSOR_ATTR_RE = re.compile(r"^sensor_")
+_L22_ID_RE = re.compile(r"^[A-Z0-9]+$")
 
 _QC_FLAG_VALUES = ("0", "1", "2", "3", "4", "7", "8", "9")
 _QC_FLAG_MEANINGS = (
@@ -268,10 +287,11 @@ _GLOBAL_FIELDS = set(_GLOBAL_LABELS)
 _VARIABLE_FIELDS = set(_VARIABLE_LABELS)
 
 _BOUND_PAIRS = (
-    ("geospatial_lat_min", "geospatial_lat_max"),
-    ("geospatial_lon_min", "geospatial_lon_max"),
-    ("geospatial_vertical_min", "geospatial_vertical_max"),
-    ("time_coverage_start", "time_coverage_end"),
+    ("geospatial_lat_min", "geospatial_lat_max", "numeric", ERROR),
+    ("geospatial_lon_min", "geospatial_lon_max", "numeric", ERROR),
+    ("geospatial_vertical_min", "geospatial_vertical_max", "numeric", ERROR),
+    ("time_coverage_start", "time_coverage_end", "datetime", ERROR),
+    ("platform_deployment_date", "platform_recovery_date", "datetime", WARNING),
 )
 
 def _singleton_spatial_bounds(current: dict) -> set:
@@ -320,57 +340,96 @@ def _cross_field_problems(
     """
     out = []
     allow_equal_bounds = allow_equal_bounds or set()
-    for lo, hi in _BOUND_PAIRS:
-        a, b = g.get(lo), g.get(hi)
+    extra = g.get("extra_global_attrs") or {}
+
+    def _get_bound(field: str) -> tuple[Any, bool]:
+        if field in g and g.get(field) is not None:
+            return g.get(field), False
+        if isinstance(extra, dict) and field in extra:
+            return extra.get(field), True
+        return None, False
+
+    for lo, hi, kind, severity in _BOUND_PAIRS:
+        a, a_is_extra = _get_bound(lo)
+        b, b_is_extra = _get_bound(hi)
+        is_extra = a_is_extra or b_is_extra
 
         if a is None or b is None or isinstance(a, bool) or isinstance(b, bool):
             continue
 
-        if (
-            isinstance(a, str) and isinstance(b, str)
-            and _ISO8601_UTC_RE.match(a) and _ISO8601_UTC_RE.match(b)
-        ):
-            dt_a = datetime.fromisoformat(a.replace("Z", "+00:00"))
-            dt_b = datetime.fromisoformat(b.replace("Z", "+00:00"))
+        if kind == "datetime":
+            dt_a = _parse_iso8601_utc(a)
+            dt_b = _parse_iso8601_utc(b)
+            if dt_a is None or dt_b is None:
+                continue
             invalid_bounds = dt_a > dt_b
-            msg = f"End date must be on or after the start date"
+            msg = (
+                f"{hi} must be on or after {lo} (OceanSITES §2.2)."
+                if is_extra
+                else "End date must be on or after the start date"
+            )
         else:
             try:
                 a_num, b_num = float(a), float(b)
             except (TypeError, ValueError):
                 continue
-            invalid_bounds = a_num > b_num
-            if lo in allow_equal_bounds and a_num == b_num:
-                invalid_bounds = False
-            msg = f"Maximum must be greater than the minimum"
+            if lo in allow_equal_bounds:
+                invalid_bounds = a_num > b_num
+                msg = "Maximum must be greater than or equal to the minimum"
+            else:
+                invalid_bounds = a_num >= b_num
+                msg = "Maximum must be greater than the minimum"
 
         if not invalid_bounds:
             continue
         out.append(Problem(
-            scope=GLOBAL, field=hi,
+            scope=GLOBAL,
+            field=hi,
+            severity=severity,
             message=msg,
             also_fields=(lo,),
-            ))
+            field_part="value" if is_extra else None,
+        ))
     return out
+    
+def _parse_iso8601_utc(val: Any) -> Optional[datetime]:
+    """Return a timezone-aware UTC datetime if val matches strict YYYY-MM-DDThh:mm:ssZ, else None."""
+    if isinstance(val, bytes):
+        val = val.decode(errors="replace")
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not _ISO8601_UTC_RE.match(s):
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 def _extra_datetime_problems(g: dict) -> list:
     out = []
     extra = g.get("extra_global_attrs") or {}
+
     for key, raw_val in extra.items():
+        if isinstance(raw_val, bytes):
+            raw_val = raw_val.decode(errors="replace")
         if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
             continue
 
         val = raw_val.strip() if isinstance(raw_val, str) else raw_val
 
         if key in _EXTRA_ISO_UTC_FIELDS:
-            if not (isinstance(val, str) and _ISO8601_UTC_RE.match(val)):
+            if _parse_iso8601_utc(val) is None:
                 out.append(Problem(
                     scope=GLOBAL,
                     field=key,
+                    severity=WARNING,
                     message=(
                         f"'{val}' is not a valid ISO 8601 UTC datetime. "
-                        "Expected format: YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DDTHH:MM:SS.fffffZ"
+                        "Expected format: YYYY-MM-DDThh:mm:ssZ"
                     ),
+                    invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                    field_part="value",
                 ))
         elif key in _EXTRA_ISO_DURATION_FIELDS:
             if not (isinstance(val, str) and _ISO8601_DURATION_RE.match(val)):
@@ -381,9 +440,11 @@ def _extra_datetime_problems(g: dict) -> list:
                         f"'{val}' is not a valid {key}. "
                         "Use ISO 8601 duration format (e.g. P1Y, P6M, PT12H, P1DT6H)."
                     ),
+                    invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                    field_part="value",
                 ))
-    return out
 
+    return out
 # --------------------------------------------------------------
 # Problem
 # --------------------------------------------------------------
@@ -462,7 +523,7 @@ def _humanize(err: dict, labels: dict) -> str:
         return f"{label} must be {options}."
 
     if etype.startswith("float") or etype.startswith("int"):
-        return f"{label} msut be a number"
+        return f"{label} must be a number"
 
     # Custom validators (ISO 8601, update_interval) already writes good prose
     return msg.removeprefix("Value error, ")
@@ -621,7 +682,14 @@ def validate_metadata(current: dict, original: dict = None) -> list:
     ):
         add(p)
 
-    variables = current.get("variables") or []
+    raw_variables = current.get("variables") or []
+    instrument_var_names = collect_instrument_variable_names(raw_variables)
+    variables = []
+    for var in raw_variables:
+        if isinstance(var, dict) and var.get("name") in instrument_var_names and var.get("var_type") == "data":
+            variables.append({**var, "var_type": "instrument"})
+        else:
+            variables.append(var)
     for var in variables:
         for p in _validate_variable(var):
             add(p)
@@ -632,6 +700,8 @@ def validate_metadata(current: dict, original: dict = None) -> list:
     for p in _ancillary_reference_problems(variables):
         add(p)
     for p in _missing_ancillary_reference_problems(variables):
+        add(p)
+    for p in _instrument_reference_problems(variables):
         add(p)
     for p in _coordinate_attribute_problems(variables):
         add(p)
@@ -652,7 +722,7 @@ def _validate_variable(var: dict) -> list:
             field='var_type',
             message=(
                 f"{var_type!r} isn't a variable type this portal understands. "
-                f"Expected on of {', '.join(_SCHEMA_BY_VAR_TYPE)}"
+                f"Expected one of {', '.join(_SCHEMA_BY_VAR_TYPE)}"
             ),
             invalid_value=var_type,
             valid_options=list(_SCHEMA_BY_VAR_TYPE)
@@ -788,7 +858,12 @@ def _validate_variable(var: dict) -> list:
 
 def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
     axis = str(var.get("axis") or "").strip().upper()
-    if axis not in _COORDINATE_VALID_RANGES:
+    is_time_coord = (
+        axis == "T"
+        or str(name).strip().upper() == "TIME"
+        or str(var.get("standard_name") or "").strip().lower() == "time"
+    )
+    if axis not in _COORDINATE_VALID_RANGES and not is_time_coord:
         return []
 
     extra_attrs = var.get("extra_attrs")
@@ -820,7 +895,7 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
 
     problems = []
 
-    for field, expected in _COORDINATE_VALID_RANGES[axis].items():
+    for field, expected in _COORDINATE_VALID_RANGES.get(axis, {}).items():
         if not attr_is_present(field):
             continue
         actual = attr_number(field)
@@ -837,7 +912,103 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
                 valid_options=[expected],
             ))
 
-    if axis == "T":
+    if is_time_coord:
+        raw_units = var.get("units")
+        if isinstance(raw_units, bytes):
+            raw_units = raw_units.decode(errors="replace")
+        units = raw_units.strip() if isinstance(raw_units, str) else ""
+
+        if units:
+            udunits_valid = True
+            try:
+                Unit(units)
+            except ValueError:
+                udunits_valid = False
+
+            match = _OCEANSITES_TIME_UNITS_RE.match(units)
+            if not udunits_valid:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="units",
+                    severity=ERROR,
+                    message=(
+                        f"'{units}' is not a valid UDUNITS-2 time unit. "
+                        "OceanSITES §2.3 requires '<time_unit> since YYYY-MM-DDThh:mm:ssZ' "
+                        "(e.g. 'days since 1950-01-01T00:00:00Z')."
+                    ),
+                    invalid_value=units,
+                ))
+            elif not match:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="units",
+                    severity=ERROR,
+                    message=(
+                        f"TIME units '{units}' must use strict OceanSITES UTC epoch format "
+                        "'<time_unit> since YYYY-MM-DDThh:mm:ssZ' with explicit 'T' and trailing 'Z' "
+                        "(e.g. 'days since 1950-01-01T00:00:00Z'; OceanSITES §2, §2.3)."
+                    ),
+                    invalid_value=units,
+                ))
+            else:
+                unit_part = match.group("unit")
+                epoch_part = match.group("epoch")
+                try:
+                    unit_is_time = Unit(unit_part).is_convertible(Unit("seconds"))
+                except ValueError:
+                    unit_is_time = False
+
+                if not unit_is_time:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="units",
+                        severity=ERROR,
+                        message=(
+                            f"'{unit_part}' in TIME units '{units}' is not a valid time unit "
+                            "(expected 'days', 'hours', 'minutes', or 'seconds')."
+                        ),
+                        invalid_value=units,
+                    ))
+                elif unit_part.lower() not in _FIXED_TIME_UNITS:  # <-- NEW
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="units",
+                        severity=ERROR,
+                        message=(
+                            f"Time unit '{unit_part}' should not be used in TIME:units (CF §4.4) "
+                            "because months and years have variable calendar lengths. "
+                            "Use a fixed unit such as 'days' (OceanSITES standard: 'days since 1950-01-01T00:00:00Z')."
+                        ),
+                        invalid_value=units,
+                    ))
+                elif _parse_iso8601_utc(epoch_part) is None:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="units",
+                        severity=ERROR,
+                        message=(
+                            f"Epoch '{epoch_part}' in TIME units '{units}' is not a valid "
+                            "calendar date/time (OceanSITES §2.3)."
+                        ),
+                        invalid_value=units,
+                    ))
+                elif unit_part.lower() not in {"d", "day", "days"}:  # <-- NEW
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="units",
+                        severity=WARNING,
+                        message=(
+                            f"OceanSITES §2.3 recommends 'days since 1950-01-01T00:00:00Z' "
+                            f"for TIME:units rather than '{unit_part}'."
+                        ),
+                        invalid_value=units,
+                    ))
         return problems
 
     if axis in {"X", "Y"}:
@@ -973,7 +1144,8 @@ def _coordinate_attribute_problems(variables: list) -> list[Problem]:
             
             if core_axes.issubset(axis_map.keys()):
                 expected_str = f"{axis_map['T']} {axis_map['Z']} {axis_map['Y']} {axis_map['X']}"
-                actual_core = " ".join([c for c in c_list if c in expected_str])
+                core_names = {axis_map['T'], axis_map['Z'], axis_map['Y'], axis_map['X']}
+                actual_core = " ".join(c for c in c_list if c in core_names)
                 
                 if actual_core != expected_str:
                     problems.append(Problem(
@@ -1304,39 +1476,429 @@ def _flag_data_values_problems(variables: list[dict]) -> list[Problem]:
     return problems
 
 def _sensor_attribute_problems(name: str, var: dict) -> list[Problem]:
-    extra_attrs = var.get("extra_attrs")
-    if not isinstance(extra_attrs, dict):
-        return []
+    raw_extra = var.get("extra_attrs")
+    extra_attrs = raw_extra if isinstance(raw_extra, dict) else {}
 
     problems = []
     for field, valid_options in (
         ("sensor_mount", _SENSOR_MOUNT_VALUES),
         ("sensor_orientation", _SENSOR_ORIENTATION_VALUES),
     ):
-        if field not in extra_attrs:
+        value = extra_attrs.get(field)
+        if value is None:
             continue
-
-        value = extra_attrs[field]
         if isinstance(value, bytes):
             value = value.decode(errors="replace")
+
         if isinstance(value, str):
-            value = value.strip()
-            if not value:
+            stripped = value.strip()
+            if not stripped:
                 continue
-            if value in valid_options:
+
+            tokens = [tok.strip() for tok in stripped.split(",")]
+            if any(not tok for tok in tokens):
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field=field,
+                    severity=WARNING,
+                    message=f"{field} contains an empty entry in its comma-separated list.",
+                    invalid_value=value,
+                    valid_options=list(valid_options),
+                    field_part="value",
+                ))
                 continue
-        elif value is None:
+
+            invalid_tokens = list(dict.fromkeys(tok for tok in tokens if tok not in valid_options))
+            if not invalid_tokens:
+                continue
+
+            bad_str = ", ".join(repr(tok) for tok in invalid_tokens)
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"Invalid {field} value(s): {bad_str}. "
+                    f"Each entry should be one of: {', '.join(valid_options)}."
+                ),
+                invalid_value=", ".join(invalid_tokens),
+                valid_options=list(valid_options),
+                field_part="value",
+            ))
             continue
 
-        problems.append(Problem(
+    if "instrument" in extra_attrs:
+        inst_raw = extra_attrs["instrument"]
+        if isinstance(inst_raw, bytes):
+            inst_raw = inst_raw.decode(errors="replace")
+        if isinstance(inst_raw, str) and inst_raw.strip():
+            inline_sensor_attrs = sorted(k for k in extra_attrs if _SENSOR_ATTR_RE.match(k))
+            if inline_sensor_attrs:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="instrument",
+                    severity=WARNING,
+                    message=(
+                        f"Variable '{name}' defines both 'instrument' and inline sensor attribute(s) "
+                        f"({', '.join(inline_sensor_attrs)}). Per OceanSITES §2.4 / §5.3, place "
+                        "sensor_* metadata on the referenced umbrella instrument variable rather than duplicating inline."
+                    ),
+                    field_part="key",
+                ))
+
+    # 1. Attribute-level L22 codes (e.g. sensor_SeaVoX_L22_code)
+    for attr_name in (k for k in extra_attrs if _SEAVOX_L22_ATTR_RE.search(k)):
+        problems.extend(_validate_l22_value(name, attr_name, extra_attrs[attr_name], field_part="value"))
+
+    # 2. Data-level L22 codes on umbrella ancillary variables (e.g. INST_SeaVoX_L22_code)
+    if _SEAVOX_L22_ATTR_RE.search(name):
+        for val in (var.get("observed_values") or []):
+            problems.extend(_validate_l22_value(name, "observed_values", val, field_part=None))
+            
+    # 2b. JCOMMOPS sensor_data_start_date / sensor_data_end_date (OceanSITES §2.4)
+    parsed_sensor_dates: dict[str, list[datetime]] = {}
+    for field in ("sensor_data_start_date", "sensor_data_end_date"):
+        if field not in extra_attrs:
+            continue
+        raw_val = extra_attrs[field]
+        if isinstance(raw_val, bytes):
+            raw_val = raw_val.decode(errors="replace")
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            continue
+
+        if not isinstance(raw_val, str):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"'{raw_val}' is not a valid ISO 8601 UTC datetime for {field}. "
+                    "Expected format: YYYY-MM-DDThh:mm:ssZ (OceanSITES §2.4)."
+                ),
+                invalid_value=raw_val if isinstance(raw_val, (int, float, bool)) else None,
+                field_part="value",
+            ))
+            continue
+
+        tokens = [tok.strip() for tok in raw_val.split(",")]
+        if any(not tok for tok in tokens):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=f"{field} contains an empty entry in its comma-separated list.",
+                invalid_value=raw_val,
+                field_part="value",
+            ))
+            continue
+
+        parsed_list: list[datetime] = []
+        invalid_tokens: list[str] = []
+        for tok in tokens:
+            dt = _parse_iso8601_utc(tok)
+            if dt is None:
+                invalid_tokens.append(tok)
+            else:
+                parsed_list.append(dt)
+
+        if invalid_tokens:
+            bad_str = ", ".join(repr(tok) for tok in invalid_tokens)
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"Invalid ISO 8601 UTC datetime(s) in {field}: {bad_str}. "
+                    "Expected format: YYYY-MM-DDThh:mm:ssZ (OceanSITES §2.4)."
+                ),
+                invalid_value=", ".join(invalid_tokens),
+                field_part="value",
+            ))
+        else:
+            parsed_sensor_dates[field] = parsed_list
+
+    starts = parsed_sensor_dates.get("sensor_data_start_date")
+    ends = parsed_sensor_dates.get("sensor_data_end_date")
+    if starts and ends:
+        # Pairwise comparison; supports 1-to-1 lists or a single shared value paired with a multi-sensor list
+        if len(starts) == len(ends):
+            pairs = list(zip(starts, ends))
+        elif len(starts) == 1:
+            pairs = [(starts[0], e) for e in ends]
+        elif len(ends) == 1:
+            pairs = [(s, ends[0]) for s in starts]
+        else:
+            pairs = []  # Length mismatch is already flagged by step 3 below
+
+        bad_positions = [i + 1 for i, (s, e) in enumerate(pairs) if e < s]
+        if bad_positions:
+            pos_note = (
+                f" (sensor entry {', '.join(map(str, bad_positions))})"
+                if len(pairs) > 1
+                else ""
+            )
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field="sensor_data_end_date",
+                severity=WARNING,
+                message=(
+                    f"sensor_data_end_date must be on or after sensor_data_start_date{pos_note} "
+                    "(OceanSITES §2.4)."
+                ),
+                field_part="value",
+            ))
+
+    # 3. Check that multi-value sensor_* comma-separated lists have matching lengths
+    multi_counts: dict[str, int] = {}
+    for field, raw_val in extra_attrs.items():
+        if not _SENSOR_ATTR_RE.match(field) or re.compile(r"^sensor_(?:comment|description|notes?)$", re.IGNORECASE).match(field):
+            continue
+        if isinstance(raw_val, bytes):
+            raw_val = raw_val.decode(errors="replace")
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            continue
+        tokens = [tok.strip() for tok in raw_val.split(",") if tok.strip()]
+        if len(tokens) > 1:
+            multi_counts[field] = len(tokens)
+
+    if len(set(multi_counts.values())) > 1:
+        summary = ", ".join(f"{k} ({n})" for k, n in multi_counts.items())
+        for field in multi_counts:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"Multi-sensor comma-separated lists have mismatched lengths: {summary}. "
+                    "Each multi-value sensor_* attribute should have one entry per sensor (or a single shared value)."
+                ),
+                field_part="value",
+            ))
+
+    return problems
+
+def _validate_l22_value(
+    var_name: str,
+    field: str,
+    raw_l22,
+    field_part: str = "value",
+) -> list[Problem]:
+    """Validate a single or comma-separated SeaVoX L22 code string."""
+    if isinstance(raw_l22, bytes):
+        raw_l22 = raw_l22.decode(errors="replace")
+
+    link_text = "SeaVoX Device Catalogue (L22) vocabulary"
+    link_url = _seavox_collection_url("L22")
+
+    if raw_l22 is None or (isinstance(raw_l22, str) and not raw_l22.strip()):
+        return []
+
+    if not isinstance(raw_l22, str):
+        return [Problem(
             scope=VARIABLE,
-            var_name=name,
+            var_name=var_name,
             field=field,
             severity=WARNING,
-            message=f"{field} should be one of: {', '.join(valid_options)}.",
-            invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
-            valid_options=list(valid_options),
-        ))
+            message=f"{field} must be a string containing one or more comma-separated L22 codes.",
+            invalid_value=raw_l22 if isinstance(raw_l22, (int, float, bool)) else None,
+            link_text=link_text,
+            link_url=link_url,
+            field_part=field_part,
+        )]
+
+    tokens = [tok.strip() for tok in raw_l22.split(",")]
+    if any(not tok for tok in tokens):
+        return [Problem(
+            scope=VARIABLE,
+            var_name=var_name,
+            field=field,
+            severity=WARNING,
+            message=f"{field} contains an empty entry in its comma-separated list.",
+            invalid_value=raw_l22,
+            link_text=link_text,
+            link_url=link_url,
+            field_part=field_part,
+        )]
+
+    valid_l22_ids, vocab_notice = _get_seavox_preferred_labels("L22")
+    if valid_l22_ids is None:
+        return [Problem(
+            scope=VARIABLE,
+            var_name=var_name,
+            field=field,
+            severity=WARNING,
+            message=f"Could not check {field} against the {link_text}. {vocab_notice or ''}".strip(),
+            invalid_value=raw_l22,
+            link_text=link_text,
+            link_url=link_url,
+            field_part=field_part,
+        )]
+
+    problems = []
+    for raw_code in tokens:
+        code = _normalize_l22_id(raw_code)
+        if not code or not _L22_ID_RE.match(code):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"Invalid SeaVoX L22 code '{raw_code}'. Expected an L22 ID "
+                    "(e.g. 'TOOL0022' or 'SDN:L22::TOOL0022')."
+                ),
+                invalid_value=raw_code,
+                link_text=link_text,
+                link_url=link_url,
+                field_part=field_part,
+            ))
+        elif code not in valid_l22_ids:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field=field,
+                severity=WARNING,
+                message=f"SeaVoX L22 code '{code}' was not found in the active {link_text}.",
+                invalid_value=code,
+                link_text=link_text,
+                link_url=link_url,
+                field_part=field_part,
+            ))
+    return problems
+
+def _instrument_reference_problems(variables: list[dict]) -> list[Problem]:
+    """Verify <PARAM>:instrument references existing variable(s) in the file (OceanSITES §2.4, §5.3)."""
+    vars_by_name = {
+        var.get("name"): var
+        for var in variables
+        if isinstance(var.get("name"), str) and var.get("name").strip()
+    }
+    referenced_umbrellas: set[str] = set()
+    problems: list[Problem] = []
+
+    for var in variables:
+        extra_attrs = var.get("extra_attrs")
+        if not isinstance(extra_attrs, dict) or "instrument" not in extra_attrs:
+            continue
+
+        var_name = var.get("name") or "(unnamed)"
+        raw_val = extra_attrs["instrument"]
+        if hasattr(raw_val, "tolist"):
+            raw_val = raw_val.tolist()
+        if isinstance(raw_val, bytes):
+            raw_val = raw_val.decode(errors="replace")
+
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            continue
+
+        values = raw_val if isinstance(raw_val, (list, tuple)) else [raw_val]
+        targets = []
+        for item in values:
+            if isinstance(item, bytes):
+                item = item.decode(errors="replace")
+            if not isinstance(item, str):
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=var_name,
+                    field="instrument",
+                    severity=ERROR,
+                    message="instrument attribute must name an umbrella instrument variable in the file.",
+                    invalid_value=item if isinstance(item, (int, float, bool)) else None,
+                    field_part="value",
+                ))
+                targets = []
+                break
+            targets.extend(item.replace(",", " ").split())
+
+        if not targets:
+            continue
+
+        if var_name in targets:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="instrument",
+                severity=ERROR,
+                message=f"Variable '{var_name}' cannot reference itself in 'instrument'.",
+                invalid_value=var_name,
+                field_part="value",
+            ))
+
+        referenced_umbrellas.update(t for t in targets if t in vars_by_name and t != var_name)
+
+        missing = list(dict.fromkeys(t for t in targets if t not in vars_by_name))
+        if missing:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="instrument",
+                severity=ERROR,
+                message=(
+                    f"Referenced instrument variable(s) not found in file: {', '.join(missing)} "
+                    "(OceanSITES §2.4)."
+                ),
+                invalid_value=", ".join(missing),
+                field_part="value",
+            ))
+
+    # Map each ancillary variable of an umbrella instrument back to its umbrella (e.g. INST_MFGR -> INST)
+    ancillary_to_umbrella: dict[str, str] = {}
+    for umbrella_name in referenced_umbrellas:
+        umbrella_var = vars_by_name.get(umbrella_name)
+        if not umbrella_var:
+            continue
+        umbrella_extra = umbrella_var.get("extra_attrs") or {}
+        raw_anc = umbrella_var.get("ancillary_variables") or umbrella_extra.get("ancillary_variables")
+        if isinstance(raw_anc, bytes):
+            raw_anc = raw_anc.decode(errors="replace")
+        if isinstance(raw_anc, str) and raw_anc.strip():
+            for anc_name in raw_anc.replace(",", " ").split():
+                ancillary_to_umbrella.setdefault(anc_name, umbrella_name)
+
+            # Warn if the umbrella variable itself also defines inline sensor_* attributes
+            if isinstance(umbrella_extra, dict):
+                for attr_name in sorted(k for k in umbrella_extra if _SENSOR_ATTR_RE.match(k)):
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=umbrella_name,
+                        field=attr_name,
+                        severity=WARNING,
+                        message=(
+                            f"'{umbrella_name}' is an umbrella instrument variable with ancillary_variables. "
+                            f"Adding '{attr_name}' mixes inline sensor_* attributes with the umbrella "
+                            "instrument method (OceanSITES §5.3)."
+                        ),
+                        field_part="key",
+                    ))
+
+    # Warn if an umbrella's ancillary instrument variable also defines inline sensor_* attributes
+    for anc_name, umbrella_name in ancillary_to_umbrella.items():
+        anc_var = vars_by_name.get(anc_name)
+        extra_attrs = (anc_var or {}).get("extra_attrs")
+        if not isinstance(extra_attrs, dict):
+            continue
+
+        for attr_name in sorted(k for k in extra_attrs if _SENSOR_ATTR_RE.match(k)):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=anc_name,
+                field=attr_name,
+                severity=WARNING,
+                message=(
+                    f"'{anc_name}' is referenced as an ancillary variable of umbrella instrument "
+                    f"'{umbrella_name}'. Adding '{attr_name}' mixes inline sensor_* attributes "
+                    "with the umbrella instrument method (OceanSITES §5.3)."
+                ),
+                field_part="key",
+            ))
 
     return problems
 
@@ -1521,14 +2083,39 @@ def _attribute_name_problems(
 
     return problems
 
+def _is_temperature_variable(name: str, var: dict) -> bool:
+    if var.get("var_type") in {"qc", "dm", "instrument", "coordinate"}:
+        return False
+
+    for attr in ("standard_name", "long_name"):
+        val = var.get(attr)
+        if isinstance(val, str) and "temperature" in val.strip().lower():
+            return True
+
+    if _OCEANSITES_PARAMETER_MAP.get(str(name).strip().upper(), "").endswith("temperature") or (
+        "temperature" in _OCEANSITES_PARAMETER_MAP.get(str(name).strip().upper(), "")
+    ):
+        return True
+
+    units = var.get("units")
+    if isinstance(units, str) and units.strip():
+        try:
+            u = Unit(units.strip())
+            # Excludes dimensionless '1' while catching degree_C, degC, K, degree_F, etc.
+            if u.is_convertible(Unit("K")):
+                return True
+        except ValueError:
+            pass
+
+    return False
+
 def _temperature_units_metadata_problems(name: str, var: dict) -> list[Problem]:
     """
     CF §3.1.2 (v1.11+): variables with a temperature standard_name should define
     `units_metadata` as one of 'temperature: on_scale', 'temperature: difference',
     or 'temperature: unknown'.
     """
-    standard_name = var.get("standard_name")
-    if not isinstance(standard_name, str) or "temperature" not in standard_name.strip().lower():
+    if not _is_temperature_variable(name, var):
         return []
 
     extra_attrs = var.get("extra_attrs")
@@ -1546,7 +2133,7 @@ def _temperature_units_metadata_problems(name: str, var: dict) -> list[Problem]:
             field="units_metadata",
             severity=WARNING,
             message=(
-                f"Variable '{name}' has a temperature-related standard_name and should "
+                f"Variable '{name}' represents a temperature quantity and should "
                 f"include a 'units_metadata' attribute set to one of: "
                 f"{', '.join(repr(v) for v in _UNITS_METADATA_TEMPERATURE_VALUES)}."
             ),
@@ -1650,6 +2237,10 @@ def _seavox_collection_url(collection_id: str) -> str:
 
 _SEAVOX_CACHE = {}
 
+def _normalize_l22_id(raw_code: str) -> str:
+    """Extract uppercase L22 ID (e.g. 'TOOL0022') from bare IDs, SDN URNs, or NERC URIs."""
+    return raw_code.strip().rstrip("/").upper().rsplit("/", 1)[-1].split("::")[-1]
+
 def _get_seavox_preferred_labels(collection_id: str) -> tuple[frozenset[str] | None, str | None]:
     global _SEAVOX_CACHE
     collection_id = collection_id.upper()
@@ -1665,6 +2256,15 @@ def _get_seavox_preferred_labels(collection_id: str) -> tuple[frozenset[str] | N
         
         with open(json_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
+
+        # Slimmed L22 format is {L22_ID: prefLabel}; return the IDs directly for L22
+        if collection_id == "L22" and isinstance(data, dict) and "@graph" not in data:
+            ids = {_normalize_l22_id(k) for k in data if isinstance(k, str) and k.strip()}
+            if not ids:
+                return None, f"Local SeaVoX {collection_id} file contains no valid IDs."
+            frozen_ids = frozenset(ids)
+            _SEAVOX_CACHE[collection_id] = frozen_ids
+            return frozen_ids, None
             
         labels = set()
         
@@ -2041,7 +2641,7 @@ def _ancillary_reference_problems(variables: list[dict]) -> list[Problem]:
             if missing:
                 problems.append(Problem(
                     scope=VARIABLE,
-                    var_name=var.get("name") or "(unamed)",
+                    var_name=var.get("name") or "(unnamed)",
                     field=field,
                     message=(
                         f"Referenced variable(s) not found: {', '.join(missing)}."

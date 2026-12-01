@@ -457,6 +457,10 @@ def build_variables_list(
                 "units": live_or_stored(units_map, 'units'),
                 "fill_value": live_or_stored(fill_values_map, 'fill_value'),
             })
+        elif var_type == "instrument":
+            variable_dict.update({
+                "long_name": live_or_stored(long_name_map, 'long_name'),
+            })
         variables.append(variable_dict)
 
     return variables

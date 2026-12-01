@@ -11,6 +11,7 @@ from ocean_sites.models.ocean_sites import (
     NetcdfQCVariableSchema,
     NetcdfDMVariableSchema,
     NetcdfUncertaintyVariableSchema,
+    NetcdfInstrumentVariableSchema,
     NetcdfDimension, 
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "NetcdfQCVariableSchema",
     "NetcdfDMVariableSchema",
     "NetcdfUncertaintyVariableSchema",
+    "NetcdfInstrumentVariableSchema",
     "NetcdfDimension", 
 ]

@@ -3,7 +3,7 @@ import re
 import numpy as np
 import netCDF4 as nc
 from portal_core.utils import app_logger as log
-from ocean_sites.utils.variable_types import infer_special_variable_type
+from ocean_sites.utils.variable_types import infer_special_variable_type, collect_instrument_variable_names
 
 class OceanSitesNetcdfParser:
 
@@ -36,6 +36,7 @@ class OceanSitesNetcdfParser:
     QC = "qc"
     DM = "dm"
     UNCERTAINTY = "uncertainty"
+    INSTRUMENT = "instrument"
     
     # SQL Alchemy NetcdfVariable fields
     NAME = "name" # also for dimension table
@@ -135,11 +136,21 @@ class OceanSitesNetcdfParser:
 
         # Add required global attributes that exist to the global_info dict
         global_info = {}
+            
         try:
             for required_attr in required_global_attrs:
                 if required_attr in global_attrs:
                     global_info[required_attr] = global_attrs.get(required_attr)
                     global_attrs.pop(required_attr)
+
+            #special handling for format version if not a string
+            fv = global_info.get(self.FORMAT_VERSION)
+            if isinstance(fv, (int, float, np.number)) and not isinstance(fv, (bool, np.bool_)):
+                global_info[self.FORMAT_VERSION] = f"{float(fv):g}"
+            elif isinstance(fv, (bytes, np.bytes_)):
+                global_info[self.FORMAT_VERSION] = fv.decode("utf-8", errors="replace").strip("\x00 ")
+            elif isinstance(fv, str):
+                global_info[self.FORMAT_VERSION] = fv.strip("\x00 ")
 
             # Add additional/optional attributes
             global_info[self.EXTRA_GLOBAL_ATTRS] = global_attrs
@@ -207,10 +218,28 @@ class OceanSitesNetcdfParser:
                     or "flag_meanings" in var.attrs
                 ):
                     var_info[self.OBSERVED_VALUES] = self._extract_unique_flag_values(var)
+                elif self._SEAVOX_L22_VAR_RE.search(name):
+                    var_info[self.OBSERVED_VALUES] = self._extract_unique_string_values(var)
 
                 variables.append(var_info)
         except Exception as e:
             log.error(f"An unexpected error occurred while reading netcdf data/qc variables: {e}")
+
+        instrument_var_names = collect_instrument_variable_names(variables)
+        for var_info in variables:
+            if var_info.get(self.NAME) in instrument_var_names and var_info.get(self.VAR_TYPE) == self.DATA:
+                var_info[self.VAR_TYPE] = self.INSTRUMENT
+                extra = var_info.setdefault(self.EXTRA_ATTRS, {})
+                if "long_name" in extra and "long_name" not in var_info:
+                    var_info["long_name"] = extra.pop("long_name")
+                for key, attr_name in (
+                    (self.UNITS, "units"),
+                    (self.FILL_VALUE, "_FillValue"),
+                    (self.COORDINATES, "coordinates"),
+                ):
+                    val = var_info.pop(key, None)
+                    if val is not None and attr_name not in extra:
+                        extra[attr_name] = val
         
         return variables
 
@@ -277,6 +306,8 @@ class OceanSitesNetcdfParser:
                 required_dict[self.UNITS] = attribute_dict.pop("units")
             if "_FillValue" in attribute_dict:
                 required_dict[self.FILL_VALUE] = attribute_dict.pop("_FillValue")
+        elif var_type == "instrument":
+            pass
 
 
         return attribute_dict, required_dict
@@ -295,6 +326,7 @@ class OceanSitesNetcdfParser:
         )
 
     _FILL_ATTR_RE = re.compile(r"^_?fill_?value$|^missing_?value$", re.IGNORECASE)
+    _SEAVOX_L22_VAR_RE = re.compile(r"(?:^|_)seavox_l22_code$", re.IGNORECASE)
 
     @classmethod
     def _extract_unique_flag_values(cls, var) -> list:
@@ -335,3 +367,37 @@ class OceanSitesNetcdfParser:
             else:
                 result.append(str(val))
         return result
+
+    @classmethod
+    def _extract_unique_string_values(cls, var) -> list[str]:
+        """Return unique non-empty, non-fill strings from a char ('S1') or string xarray DataArray."""
+        raw = np.asarray(var.values)
+        if raw.size == 0:
+            return []
+
+        # Classic NetCDF char arrays (e.g. shape (n_inst, strlen) or (strlen,), dtype='|S1')
+        if raw.dtype.kind == "S" and raw.dtype.itemsize == 1 and raw.ndim >= 1:
+            raw = nc.chartostring(raw)
+
+        fill_strings = set()
+        for key, raw_fill in var.attrs.items():
+            if cls._FILL_ATTR_RE.match(str(key)) and raw_fill is not None:
+                fv = (
+                    raw_fill.decode("utf-8", errors="replace")
+                    if isinstance(raw_fill, (bytes, np.bytes_))
+                    else str(raw_fill)
+                )
+                fill_strings.add(fv.replace("\x00", "").strip())
+
+        seen = set()
+        values = []
+        for item in np.atleast_1d(raw).ravel().tolist():
+            if isinstance(item, (bytes, np.bytes_)):
+                item = item.decode("utf-8", errors="replace")
+            if not isinstance(item, str):
+                continue
+            cleaned = item.replace("\x00", "").strip()
+            if cleaned and cleaned not in fill_strings and cleaned not in seen:
+                seen.add(cleaned)
+                values.append(cleaned)
+        return values
