@@ -257,18 +257,22 @@ def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, remov
     action_button = html.Button(btn_text, id=action_id, n_clicks=0, style=btn_style)
     
     base_val_cls = 'nc-var-extra-attr-value' if var_uid is not None else 'nc-extra-attr-value'
-    val_cls = (                                                                                  # <-- NEW
-        f"{base_val_cls} is-{value_problem['severity']}"                                         # <-- NEW
-        if (value_problem and not removed) else base_val_cls                                     # <-- NEW
-    )                                                                                            # <-- NEW
-    val_err_children = (                                                                         # <-- NEW
-        _err_text(                                                                               # <-- NEW
-            value_problem['message'],                                                            # <-- NEW
-            value_problem['severity'],                                                           # <-- NEW
-            value_problem.get('link_text'),                                                      # <-- NEW
-            value_problem.get('link_url'),                                                       # <-- NEW
-        )                                                                                        # <-- NEW
-        if (value_problem and not removed) else []                                               # <-- NEW
+    val_cls = (
+        f"{base_val_cls} is-{value_problem['severity']}"
+        if (value_problem and not removed) else base_val_cls
+    )
+    val_err_children = (
+        _err_text(
+            value_problem['message'],
+            value_problem['severity'],
+            value_problem.get('link_text'),
+            value_problem.get('link_url'),
+        )
+        if (
+            value_problem
+            and not removed
+            and value_problem.get('field') == (key or '').strip()
+        ) else []
     )
 
     value_input = dcc.Input(
