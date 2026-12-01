@@ -294,6 +294,24 @@ _UNITS_METADATA_TEMPERATURE_VALUES = (
     "temperature: unknown",
 )
 
+_CF_CELL_METHODS = frozenset({
+    "point",
+    "sum",
+    "mean",
+    "maximum",
+    "minimum",
+    "mid_range",
+    "standard_deviation",
+    "variance",
+    "mode",
+    "median",
+})
+
+# Matches `<dim_or_coord>: <method>` while ignoring parenthesized `(<qualifier>: ...)` clauses
+_CELL_METHOD_ENTRY_RE = re.compile(
+    r"(?:^|(?<=\s|\)))([A-Za-z0-9_]+(?:\s*:\s*[A-Za-z0-9_]+)*)\s*:\s*([A-Za-z_]+)"
+)
+
 # Same list save_all_ocean_sites_metadata() casts before insertion. Kept in sync so the validator sees the same types the DB will.
 VARIABLE_STRING_FIELDS = (
     "fill_value", "flag_values", "flag_meanings", "axis", "standard_name", "units"
@@ -817,6 +835,8 @@ def validate_metadata(current: dict, original: dict = None,
     for p in _coordinate_attribute_problems(variables):
         add(p)
     for p in _dimension_order_problems(variables):
+        add(p)
+    for p in _cell_methods_problems(variables):
         add(p)
 
     return [asdict(p) for p in problems]
@@ -2478,6 +2498,138 @@ def _ancillary_variable_problems(variables: list[dict]) -> list[Problem]:
             ))
     return problems
 
+def _cell_methods_problems(variables: list[dict]) -> list[Problem]:
+    """
+    CF §7.3 / Appendix E & OceanSITES §2.4:
+    Verify every `<name>: <method>` entry in `cell_methods` references an existing
+    dimension or coordinate variable and uses a valid CF Appendix E method.
+    """
+    known_names: set[str] = set()
+    for var in variables or []:
+        if not isinstance(var, dict):
+            continue
+        v_name = var.get("name")
+        if isinstance(v_name, str) and v_name.strip():
+            v_name = v_name.strip()
+            axis_val = str(
+                var.get("axis")
+                or (var.get("extra_attrs") or {}).get("axis")
+                or (var.get("attributes") or {}).get("axis")
+                or ""
+            ).strip().upper()
+            if var.get("var_type") == "coordinate" or axis_val in _AXIS_ORDER:
+                known_names.add(v_name)
+
+        raw_dims = var.get("dimensions")
+        if isinstance(raw_dims, (list, tuple)):
+            dims = [str(d).strip() for d in raw_dims if str(d).strip()]
+        elif isinstance(raw_dims, str):
+            dims = raw_dims.strip().split()
+        else:
+            dims = []
+        known_names.update(dims)
+
+    problems: list[Problem] = []
+    for var in variables or []:
+        if not isinstance(var, dict):
+            continue
+        extra_attrs = var.get("extra_attrs") or {}
+        attributes = var.get("attributes") or {}
+        raw_cm = (
+            var.get("cell_methods")
+            if var.get("cell_methods") is not None
+            else extra_attrs.get("cell_methods")
+            if "cell_methods" in extra_attrs
+            else attributes.get("cell_methods")
+        )
+        if isinstance(raw_cm, bytes):
+            raw_cm = raw_cm.decode(errors="replace")
+        if raw_cm is None or (isinstance(raw_cm, str) and not raw_cm.strip()):
+            continue
+
+        var_name = var.get("name") or "(unnamed)"
+        if not isinstance(raw_cm, str):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="cell_methods",
+                severity=WARNING,
+                message="cell_methods must be a string of '<name>: <method>' entries (CF §7.3).",
+                invalid_value=raw_cm if isinstance(raw_cm, (int, float, bool)) else None,
+            ))
+            continue
+
+        cm_text = raw_cm.strip()
+        # Strip parenthesized qualifiers like `(interval: 1 hour comment: ...)` before parsing entries
+        stripped_text = re.sub(r"\([^)]*\)", " ", cm_text)
+        matches = list(_CELL_METHOD_ENTRY_RE.finditer(stripped_text))
+
+        if not matches:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="cell_methods",
+                severity=WARNING,
+                message=(
+                    f"Invalid cell_methods syntax '{cm_text}'. Expected '<name>: <method>' "
+                    f"(valid CF Appendix E methods: {', '.join(sorted(_CF_CELL_METHODS))}; CF §7.3)."
+                ),
+                invalid_value=cm_text,
+            ))
+            continue
+
+        # Ensure there are no stray non-whitespace/non-parenthesis tokens outside `<name>: <method>` pairs
+        residual = stripped_text
+        for m in reversed(matches):
+            residual = residual[:m.start()] + " " + residual[m.end():]
+        if residual.strip():
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="cell_methods",
+                severity=WARNING,
+                message=(
+                    f"Could not parse all entries in cell_methods '{cm_text}'. "
+                    "Use '<name>: <method>' format separated by spaces (CF §7.3)."
+                ),
+                invalid_value=cm_text,
+            ))
+            continue
+
+        for m in matches:
+            names_part = m.group(1)
+            method = m.group(2).strip().lower()
+
+            for ref_name in (part.strip() for part in names_part.split(":")):
+                if ref_name not in known_names:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=var_name,
+                        field="cell_methods",
+                        severity=WARNING,
+                        message=(
+                            f"'{ref_name}' in cell_methods is not an existing dimension or "
+                            "coordinate variable in the file (CF §7.3)."
+                        ),
+                        invalid_value=ref_name,
+                    ))
+
+            if method not in _CF_CELL_METHODS:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=var_name,
+                    field="cell_methods",
+                    severity=WARNING,
+                    message=(
+                        f"'{m.group(2).strip()}' is not a valid CF Appendix E cell method. "
+                        f"Expected one of: {', '.join(sorted(_CF_CELL_METHODS))} (CF §7.3)."
+                    ),
+                    invalid_value=m.group(2).strip(),
+                    valid_options=sorted(_CF_CELL_METHODS),
+                ))
+
+    return problems
+
 def _processing_level_problems(
     extra_attrs: Any, scope: str, var_name: Optional[str] = None
 ) -> list[Problem]:
@@ -2850,6 +3002,7 @@ def _data_variable_name_problems(name: str, var: dict) -> list[Problem]:
     if not units or not isinstance(units, str):
         return problems
     
+    #special cases
     if units.strip().lower() in ["psu", "pss-78"]:
         problems.append(Problem(
             scope=VARIABLE,
@@ -2860,6 +3013,21 @@ def _data_variable_name_problems(name: str, var: dict) -> list[Problem]:
                 f"'{units}' is not a valid CF/UDUNITS unit because salinity is a dimensionless ratio. "
                 "Per CF Conventions, for practical salinity, use '1' or '1e-3' instead."
                 "For absolute salinity, use 'g/kg' (or 'g kg-1')."
+            )
+        ))
+        return problems
+    
+    if units.strip().lower() in ["ntu", "fnu", "ftu"]:
+        problems.append(Problem(
+            scope=VARIABLE,
+            var_name=name,
+            field="units",
+            severity=WARNING,
+            message=(
+                f"'{units}' is not a recognized CF/UDUNITS unit (turbidity units like NTU/FNU/FTU "
+                "depend on optical measurement method/calibration rather than UDUNITS base units). "
+                "Consider using dimensionless '1' (or '1e-3') for CF/UDUNITS compatibility and "
+                "documenting the measurement method/scale in comments or instrument attributes."
             )
         ))
         return problems
