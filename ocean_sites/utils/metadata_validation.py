@@ -843,6 +843,8 @@ def validate_metadata(current: dict, original: dict = None,
         add(p)
     for p in _cell_methods_problems(variables):
         add(p)
+    for p in _data_mode_problems(globals_clean, variables):
+        add(p)
 
     return [asdict(p) for p in problems]
 
@@ -1575,7 +1577,7 @@ def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
 
 def _dm_indicator_problems(name: str, var: dict) -> list[Problem]:
     extra_attrs = var.get("extra_attrs")
-    if not isinstance(extra_attrs, dict) or "DM_indicator" not in extra_attrs:
+    if not isinstance(extra_attrs, dict):
         return []
 
     problems = []
@@ -1600,6 +1602,78 @@ def _dm_indicator_problems(name: str, var: dict) -> list[Problem]:
             valid_options=list(_DM_FLAG_VALUES),
             field_part="value",
         ))
+    return problems
+
+def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Problem]:
+    """OceanSITES Ref Table 4 cross-checks for data_mode, :DM_indicator, and *_DM arrays."""
+    problems: list[Problem] = []
+    sample_modes = set(_DM_FLAG_VALUES[:3])  # {'R', 'P', 'D'}
+    gdm = str((global_attrs or {}).get("data_mode") or "").strip()
+
+    def emit(field: str, msg: str, var_name: str | None = None, severity: str = WARNING, **kw):
+        problems.append(Problem(
+            scope=VARIABLE if var_name else GLOBAL, var_name=var_name,
+            field=field, severity=severity, message=msg, **kw,
+        ))
+
+    dm_vars = {
+        name: v for v in (variables or [])
+        if isinstance(v, dict) and (name := (v.get("name") or "").strip())
+        and (v.get("var_type") == "dm" or (name.upper().endswith("_DM") and len(name) > 3))
+    }
+    dm_names_cf = {k.casefold() for k in dm_vars}
+
+    # 1. Valid :DM_indicator cross-checks (invalid codes are already flagged by _dm_indicator_problems)
+    indicators: dict[str, tuple[str, str, str]] = {}
+    data_modes: set[str] = set()
+    for var in variables or []:
+        if not isinstance(var, dict) or not (name := (var.get("name") or "").strip()):
+            continue
+        extra = var.get("extra_attrs")
+        if not isinstance(extra, dict):
+            continue
+        for key, raw in extra.items():
+            if _resolve_canonical_attr(key, VARIABLE) != "DM_indicator":
+                continue
+            val = (raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw or "")).strip()
+            if val not in _DM_FLAG_VALUES:
+                continue
+            indicators[name.casefold()] = (name, key, val)
+            if var.get("var_type") == "data" and val in sample_modes:
+                data_modes.add(val)
+            if val == "M" and f"{name}_dm".casefold() not in dm_names_cf:
+                emit(key, f"'{name}:{key}' is 'M', but no '{name}_DM' variable exists (OceanSITES Ref Table 4).", name, invalid_value=val, field_part="value")
+            if gdm in sample_modes and val != gdm:
+                emit(key, f"'{name}:{key}' is '{val}', contradicting global data_mode '{gdm}' (OceanSITES Ref Table 4).", name, invalid_value=val, field_part="value")
+
+    # 2. *_DM per-sample observed_values checks
+    for dm_name, dm_var in dm_vars.items():
+        raw_obs = dm_var.get("observed_values")
+        obs = raw_obs if isinstance(raw_obs, (list, tuple, set)) else ([raw_obs] if raw_obs is not None else [])
+        decoded = [x.decode(errors="replace").replace("\x00", "") if isinstance(x, bytes) else x for x in obs]
+        fill = _parse_flag_values(dm_var.get("fill_value") or (dm_var.get("extra_attrs") or {}).get("_FillValue"))
+        samples = _parse_flag_values(decoded) - fill
+        if not samples:
+            continue
+
+        if bad := sorted(samples - sample_modes):
+            m_note = "'M' is only valid in data_mode or :DM_indicator; " if any(s.upper() == "M" for s in bad) else ""
+            bad_str = ", ".join(bad)
+            emit("observed_values", f"'{dm_name}' has invalid sample mode(s): {bad_str}. {m_note}Only 'R', 'P', or 'D' are valid per sample (OceanSITES Ref Table 4).", dm_name, ERROR, invalid_value=bad_str, valid_options=list(_DM_FLAG_VALUES[:3]))
+
+        valid = samples & sample_modes
+        parent_cf = dm_name[:-3].casefold() if dm_name.upper().endswith("_DM") else ""
+        p_name, p_key, p_ind = indicators.get(parent_cf, ("", "DM_indicator", ""))
+        if p_ind in sample_modes and (valid - {p_ind}):
+            emit(p_key, f"'{dm_name}' sample modes {sorted(valid)} contradict '{p_name}:{p_key}' ('{p_ind}').", p_name, invalid_value=p_ind, field_part="value")
+        elif gdm in sample_modes and (valid - {gdm}):
+            emit("data_mode", f"'{dm_name}' sample modes {sorted(valid)} contradict global data_mode '{gdm}' (OceanSITES Ref Table 4).", invalid_value=gdm)
+
+    # 3. Global data_mode == 'M' requires *_DM variables or mixed :DM_indicator values
+    if gdm == "M" and not dm_vars and len(data_modes) < 2:
+        detail = f"':DM_indicator' only uses '{next(iter(data_modes))}'" if data_modes else "no '<PARAM>_DM' variables or mixed ':DM_indicator' values exist"
+        emit("data_mode", f"Global data_mode is 'M' (mixed), but {detail} (OceanSITES Ref Table 4).", invalid_value=gdm)
+
     return problems
 
 def _parse_flag_values(raw) -> set[str]:
