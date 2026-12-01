@@ -81,8 +81,12 @@ _ISO8601_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
 _ISO8601_DURATION_RE = re.compile(
     r"^P(?!T?$)(\d+Y)?(\d+M)?(\d+D)?(T(?!$)(\d+H)?(\d+M)?(\d+(?:\.\d+)?S)?)?$"
 )
-_EXTRA_ISO_UTC_FIELDS = {"date_modified", "date_issued"}
+_OCEANSITES_TIME_UNITS_RE = re.compile(
+    r"^(?P<unit>[A-Za-z_]+)\s+since\s+(?P<epoch>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)$"
+)
+_EXTRA_ISO_UTC_FIELDS = {"date_modified", "date_issued", "platform_deployment_date", "platform_recovery_date",}
 _EXTRA_ISO_DURATION_FIELDS = {"time_coverage_duration", "time_coverage_resolution"}
+_VARIABLE_ISO_UTC_FIELDS = {"sensor_data_start_date", "sensor_data_end_date"}
 
 _OCEANSITES_PARAMETER_MAP = {
     "AIRT": "air_temperature",
@@ -360,26 +364,50 @@ def _cross_field_problems(
             also_fields=(lo,),
             ))
     return out
+    
+def _parse_iso8601_utc(val: Any) -> Optional[datetime]:
+    """Return a timezone-aware UTC datetime if val matches strict YYYY-MM-DDThh:mm:ssZ, else None."""
+    if isinstance(val, bytes):
+        val = val.decode(errors="replace")
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not _ISO8601_UTC_RE.match(s):
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 def _extra_datetime_problems(g: dict) -> list:
     out = []
     extra = g.get("extra_global_attrs") or {}
+    parsed_utc: dict[str, datetime] = {}
+    
     for key, raw_val in extra.items():
+        if isinstance(raw_val, bytes):
+            raw_val = raw_val.decode(errors="replace")
         if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
             continue
 
         val = raw_val.strip() if isinstance(raw_val, str) else raw_val
 
         if key in _EXTRA_ISO_UTC_FIELDS:
-            if not (isinstance(val, str) and _ISO8601_UTC_RE.match(val)):
+            dt = _parse_iso8601_utc(val)
+            if dt is None:
                 out.append(Problem(
                     scope=GLOBAL,
                     field=key,
+                    severity=WARNING,
                     message=(
                         f"'{val}' is not a valid ISO 8601 UTC datetime. "
-                        "Expected format: YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DDTHH:MM:SS.fffffZ"
+                        "Expected format: YYYY-MM-DDTHH:MM:SSZ"
                     ),
+                    invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                    field_part="value",
                 ))
+            else:
+                parsed_utc[key] = dt
         elif key in _EXTRA_ISO_DURATION_FIELDS:
             if not (isinstance(val, str) and _ISO8601_DURATION_RE.match(val)):
                 out.append(Problem(
@@ -389,9 +417,26 @@ def _extra_datetime_problems(g: dict) -> list:
                         f"'{val}' is not a valid {key}. "
                         "Use ISO 8601 duration format (e.g. P1Y, P6M, PT12H, P1DT6H)."
                     ),
+                    invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                    field_part="value",
                 ))
-    return out
 
+    deploy_dt = parsed_utc.get("platform_deployment_date")
+    recover_dt = parsed_utc.get("platform_recovery_date")
+    if deploy_dt is not None and recover_dt is not None and recover_dt < deploy_dt:
+        out.append(Problem(
+            scope=GLOBAL,
+            field="platform_recovery_date",
+            severity=WARNING,
+            message=(
+                "platform_recovery_date must be on or after platform_deployment_date "
+                "(OceanSITES §2.2)."
+            ),
+            also_fields=("platform_deployment_date",),
+            field_part="value",
+        ))
+
+    return out
 # --------------------------------------------------------------
 # Problem
 # --------------------------------------------------------------

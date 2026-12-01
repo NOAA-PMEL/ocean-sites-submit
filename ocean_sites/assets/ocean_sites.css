@@ -6,15 +6,23 @@
 /* For metadata validation */
 .nc-field-err:empty { display: none; }
 
-.nc-field-wrap.is-error input,
-.nc-field-wrap.is-error .Select-control {
+.nc-field-wrap.is-error .dash-input-container,
+.nc-field-wrap.is-error > input,
+.nc-field-wrap.is-error .Select-control,
+.nc-field-wrap.is-error .dash-dropdown,
+.nc-field-wrap.is-error .dash-dropdown-trigger {
     border-color: rgba(255, 77, 77, 0.7) !important;
     background-color: rgba(42, 18, 21, 0.3) !important; /* Semi-translucent dark crimson */
+    /* box-shadow: 0 0 0 1px rgba(255, 77, 77, 0.2) !important; */
 }
-.nc-field-wrap.is-warning input,
-.nc-field-wrap.is-warning .Select-control {
+.nc-field-wrap.is-warning .dash-input-container,
+.nc-field-wrap.is-warning > input,
+.nc-field-wrap.is-warning .Select-control,
+.nc-field-wrap.is-warning .dash-dropdown,
+.nc-field-wrap.is-warning .dash-dropdown-trigger {
     border-color: rgba(247, 180, 79, .55) !important;
     background-color: rgba(247, 180, 79, .04) !important;
+    /* box-shadow: 0 0 0 1px rgba(247, 180, 79, 0.18) !important; */
 }
 
 /* change datatype styling for errors 

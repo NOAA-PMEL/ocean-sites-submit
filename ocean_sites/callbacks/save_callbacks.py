@@ -183,10 +183,19 @@ def register_callbacks(app):
         if not state_current_submission:
             raise PreventUpdate
 
+        triggered = set(ctx.triggered_prop_ids)
         should_open = (
-            'open-metadata-store.data' in ctx.triggered_prop_ids
+            'open-metadata-store.data' in triggered
             and open_metadata_store is not None
         )
+
+        # When Edit -> Metadata is clicked on a different row, both current-submission
+        # and open-metadata-store fire together; let the open-metadata-store pass handle it.
+        if (
+            triggered == {'current-submission.data'}
+            and open_metadata_store is not None
+        ):
+            raise PreventUpdate
         
         with Session(postgres_engine) as session:
             metadata_dict = load_ocean_sites_metadata(
@@ -466,7 +475,8 @@ def register_callbacks(app):
         # Guard against premature sync calls during form initialization/loading
         if (
             not vars_store
-            or ctx.triggered_id == 'nc-vars-store'
+            or len(ctx.triggered) > 1
+            or ctx.triggered_id in ('nc-vars-store', 'nc-extra-attrs-store')
             or current_edited_data.get('_submission_id') != submission_id
         ):
             raise PreventUpdate
@@ -534,7 +544,19 @@ def register_callbacks(app):
     def compute_metadata_problems(original, current):
         if not current:
             return []
-        return validate_metadata(current, original)
+        sub_id = current.get('_submission_id')
+        if (
+            original
+            and original.get('_submission_id')
+            and sub_id
+            and original.get('_submission_id') != sub_id
+        ):
+            raise PreventUpdate
+
+        problems = validate_metadata(current, original)
+        for p in problems:
+            p['_submission_id'] = sub_id
+        return problems
 
     @app.callback(
     Output('metadata-validation-mode', 'data'),
@@ -655,6 +677,10 @@ def register_callbacks(app):
     )
     def update_sidebar_counts(problems, mode, submission_id):
         loud = bool(submission_id) and (mode or {}).get('loud_for') == submission_id
+        problems = [
+            p for p in (problems or [])
+            if p.get('_submission_id') in (None, submission_id)
+        ]
         all_problems = problems or []
         counted_errors = all_problems
         #counted_errors = (

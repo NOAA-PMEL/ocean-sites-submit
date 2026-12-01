@@ -66,7 +66,7 @@ def _global_attr_note(extra_text=None):
             'alignItems': 'flex-start',
             'gap': '9px',
             'backgroundColor': '#1a1a1a',
-            'border': f'1px solid $4f8ef7',
+            'border': f'1px solid #4f8ef7',
             'borderLeft': '3px solid #3faef7',
             'borderRadius': '4px',
             'padding': '9px 12px',
@@ -208,7 +208,9 @@ def _coverage_field(field_id: str, label: str, nc_key: str, placeholder: str, di
 # -----------------------------------------------------------------------------
 # Helper: add extra attribute row (used in the callbacks)
 # -----------------------------------------------------------------------------
-def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, removed: bool, is_original: bool):
+def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, removed: bool, is_original: bool,
+    key_problem: dict = None,
+    value_problem: dict = None,):
     """
     Builds the inner children of one extra-attr row. Factored out of the _extra_attr_row function so
     the soft-remove/undo callback can regenerate ONLY this row's contents via a MATCH-scoped Output, 
@@ -253,9 +255,25 @@ def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, remov
 
     # Render a single button container element
     action_button = html.Button(btn_text, id=action_id, n_clicks=0, style=btn_style)
+    
+    base_val_cls = 'nc-var-extra-attr-value' if var_uid is not None else 'nc-extra-attr-value'
+    val_cls = (                                                                                  # <-- NEW
+        f"{base_val_cls} is-{value_problem['severity']}"                                         # <-- NEW
+        if (value_problem and not removed) else base_val_cls                                     # <-- NEW
+    )                                                                                            # <-- NEW
+    val_err_children = (                                                                         # <-- NEW
+        _err_text(                                                                               # <-- NEW
+            value_problem['message'],                                                            # <-- NEW
+            value_problem['severity'],                                                           # <-- NEW
+            value_problem.get('link_text'),                                                      # <-- NEW
+            value_problem.get('link_url'),                                                       # <-- NEW
+        )                                                                                        # <-- NEW
+        if (value_problem and not removed) else []                                               # <-- NEW
+    )
+
     value_input = dcc.Input(
         id=value_id,
-        className='nc-var-extra-attr-value' if var_uid is not None else 'nc-extra-attr-value',
+        className=val_cls,
         type='text',
         value=value,
         placeholder='value',
@@ -276,7 +294,7 @@ def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, remov
                 html.Div(
                     id={'type': 'nc-var-extra-attr-err', 'index': var_uid, 'attr_uid': uid},
                     className='nc-field-err',
-                    children=[],
+                    children=val_err_children,
                 ),
             ],
         )
@@ -288,14 +306,24 @@ def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, remov
                 html.Div(
                     id={'type': 'nc-extra-attr-err', 'index': uid},
                     className='nc-field-err',
-                    children=[],
+                    children=val_err_children,
                 ),
             ],
         )
 
+    base_key_cls = 'nc-var-extra-attr-key' if var_uid is not None else 'nc-extra-attr-key'
+    key_cls = (
+        f"{base_key_cls} is-{key_problem['severity']}"
+        if (key_problem and not removed) else base_key_cls
+    )
+    key_err_children = (
+        _err_text(key_problem['message'], key_problem['severity'])
+        if (key_problem and not removed) else []
+    )
+
     key_input = dcc.Input(
         id=key_id,
-        className='nc-var-extra-attr-key' if var_uid is not None else 'nc-extra-attr-key',
+        className=key_cls,
         type='text',
         value=key,
         placeholder='attribute name',
@@ -321,7 +349,7 @@ def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, remov
             html.Div(
                 id=key_err_id,
                 className='nc-field-err',
-                children=[],
+                children=key_err_children,
             ),
         ],
     )
@@ -338,7 +366,9 @@ def _extra_attr_row_children(uid: str, key: str, value: str, var_uid: str, remov
         action_button
     ]
     
-def _extra_attr_row(uid: str, key: str = '', value: str = '', var_uid: str=None, removed: bool = False, is_original: bool = False):
+def _extra_attr_row(uid: str, key: str = '', value: str = '', var_uid: str=None, removed: bool = False, is_original: bool = False,
+    key_problem: dict = None,
+    value_problem: dict = None):
     """
     A single key/value row for the extra_global_attrs section.
     Rendered by callback into nc-extra-attrs-container.
@@ -373,7 +403,8 @@ def _extra_attr_row(uid: str, key: str = '', value: str = '', var_uid: str=None,
             'marginBottom': '6px', 
             'opacity': '0.55' if removed else '1'
         },
-        children=_extra_attr_row_children(uid, key, value, var_uid, removed, is_original)
+        children=_extra_attr_row_children(uid, key, value, var_uid, removed, is_original,
+                key_problem=key_problem,value_problem=value_problem)
     )
 # ---------------------------------------------------------------------------
 # Main layout

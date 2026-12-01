@@ -148,21 +148,47 @@ def register_callbacks(app):
         Output('nc-dimension-strip', 'children'),
         Output('metadata-problems-store', 'data', allow_duplicate=True),
         Output('metadata-diff-store', 'data', allow_duplicate=True),
+        Output('metadata-ready-store', 'data'),                         # <-- MOVED HERE
+        Output('open-metadata-store', 'data', allow_duplicate=True),    # <-- MOVED HERE
 
-        Input('metadata-load-signal-store', 'data'),
+        Input('metadata-load-signal-store', 'data'),                    # <-- ONLY INPUT
+        State('current-submission', 'data'),                            # <-- DEMOTED TO STATE
         State('original-parsed-data-store', 'data'),
+        State('metadata-modal-overlay', 'style'),                       # <-- ADDED
         prevent_initial_call='initial_duplicate'
+    )
+    def load_and_render_metadata_from_db(metadata_store, submission_id, original_store, modal_style):
+        log.debug(
+            f"[load_and_render_metadata_from_db]: triggered={ctx.triggered_id}, "
+            f"sub={submission_id}, meta_sub={(metadata_store or {}).get('_submission_id')}"
         )
-    def load_and_render_metadata_from_db(metadata_store, original_store):
-        log.debug(f"[load_and_render_metadata_from_db]: attempting to load and render data from db...")
-        
+
+        # Ignore a stale metadata-load-signal-store payload from another submission
+        if (
+            isinstance(metadata_store, dict)
+            and metadata_store.get('_submission_id')
+            and submission_id
+            and metadata_store.get('_submission_id') != submission_id
+        ):
+            raise PreventUpdate
+
         original_store = (
             metadata_store.get('_original_dict')
             if isinstance(metadata_store, dict) and '_original_dict' in metadata_store
             else original_store
         )
 
-        # TO prevent metadata_store being populated with stale data from other submissions
+        # Open the modal directly once hydration completes
+        is_closed = (modal_style or {}).get('display') in (None, 'none')
+        should_open_now = (
+            is_closed
+            and isinstance(metadata_store, dict)
+            and bool(metadata_store.get('_open_modal'))
+        )
+        ready_signal = {'ts': time.time()} if should_open_now else no_update
+        next_open_store = None if should_open_now else no_update
+
+        # To prevent metadata_store being populated with stale data from other submissions
         if not metadata_store or (not metadata_store.get("global_attributes") and not metadata_store.get("variables")):
             empty_msg = [
                 html.P(
@@ -181,22 +207,46 @@ def register_callbacks(app):
                 empty_msg,  # nc-extra-attrs-container
                 [],         # nc-extra-attrs-store
                 "", "", "", "", "", "", "", "", "", "",  # Text field values (10 fields)
-                None, None, None,                        # Dropdowns values (data-mode, type, format)
+                None, None, None,                        # Dropdown values (data-mode, type, format)
                 "", "",                                  # site_code, platform_code
                 [],         # nc-var-cards-container
                 [],         # nc-vars-store
                 "0 variables",  # nc-var-count
                 [],          # nc-dimension-strip
-                [], None
+                [], None,
+                ready_signal,
+                next_open_store,
             )
-        # ------------------------------------------------------------------------------------------
 
+        # 1. Coerce invalid enum values & compute problems BEFORE building extra-attr rows
+        required_global_attrs = metadata_store.get("global_attributes", {})
+        normalized_global = dict(required_global_attrs)
+        for field, enum_cls in GLOBAL_ATTR_ENUM_FIELDS.items():
+            coerced = _coerce_enum(normalized_global.get(field), enum_cls)
+            normalized_global[field] = coerced.value if coerced is not None else None
+        normalized_meta = {**metadata_store, "global_attributes": normalized_global}
+
+        sub_id = metadata_store.get('_submission_id')
+        problems = validate_metadata(normalized_meta, original_store)
+        for p in problems:
+            p['_submission_id'] = sub_id
+        diff = build_metadata_diff(original_store, normalized_meta) if original_store else None
+
+        by_field = global_problems_by_field(problems)
+        extra_problem_map = {}
+        for p in problems:
+            if p['scope'] != 'global':
+                continue
+            part = p.get('field_part') or 'value'
+            extra_problem_map.setdefault(p['field'], {}).setdefault(part, p)
+
+        # 2. Extra global attributes (baked with initial key/value problems on frame 1)
         original_extra_global = (
             (original_store or {}).get("global_attributes", {}).get("extra_global_attrs", {}) or {}
         )
 
         extra_attrs_store = []
-        extra_global_attrs = metadata_store.get("global_attributes", {}).get("extra_global_attrs", {}) or {}
+        extra_global_attrs = required_global_attrs.get("extra_global_attrs", {}) or {}
         for key, value in extra_global_attrs.items():
             extra_attrs_store.append({
                 'uid': str(uuid.uuid4()),
@@ -216,14 +266,25 @@ def register_callbacks(app):
                     'removed': True
                 })
 
+        extra_global_attrs_children = []
+        for entry in extra_attrs_store:
+            field = entry['key']
+            fp = extra_problem_map.get(field)
+            key_prob = fp.get('key') if fp is not None else None
+            val_prob = fp.get('value') if fp is not None else by_field.get(field)
+            extra_global_attrs_children.append(
+                _extra_attr_row(
+                    uid=entry['uid'],
+                    key=entry['key'],
+                    value=entry['value'],
+                    is_original=entry['is_original'],
+                    removed=entry['removed'],
+                    key_problem=key_prob,
+                    value_problem=val_prob,
+                )
+            )
 
-        extra_global_attrs_children = [
-            _extra_attr_row(uid=entry['uid'], key=entry['key'], value=entry['value'], is_original=entry['is_original'], removed=entry['removed'])
-            for entry in extra_attrs_store
-        ]
-
-        # 2. Required fields
-        required_global_attrs = metadata_store.get("global_attributes", {})
+        # 3. Required global fields
         coverage_start = required_global_attrs.get("time_coverage_start", "")
         coverage_end = required_global_attrs.get("time_coverage_end", "")
         vertical_min = required_global_attrs.get("geospatial_vertical_min", "")
@@ -234,13 +295,13 @@ def register_callbacks(app):
         lon_max = required_global_attrs.get("geospatial_lon_max", "")
         update_interval = required_global_attrs.get("update_interval", "")
         date_created = required_global_attrs.get("date_created", "")
-        data_mode = required_global_attrs.get("data_mode", "")
-        data_type = required_global_attrs.get("data_type", "")
-        format_version = required_global_attrs.get("format_version", "")  
-        site_code = required_global_attrs.get("site_code", "")   
+        data_mode = normalized_global.get("data_mode")
+        data_type = normalized_global.get("data_type")
+        format_version = normalized_global.get("format_version")
+        site_code = required_global_attrs.get("site_code", "")
         platform_code = required_global_attrs.get("platform_code", "")
 
-        # ---- Variables ----
+        # 4. Variables
         original_vars_by_name = {
             v.get('name'): v for v in (original_store or {}).get("variables", [])
         }
@@ -274,26 +335,16 @@ def register_callbacks(app):
                 )
             )
 
-        # 2. Build dimensions strip
+        # 5. Dimensions strip
         dimensions = metadata_store.get("dimensions", [])
         dimensions_children = [_dimension_strip(dimensions)]
 
-        # Coerce invalid enum values to None so initial validation matches the UI dropdowns
-        normalized_global = dict(required_global_attrs)
-        for field, enum_cls in GLOBAL_ATTR_ENUM_FIELDS.items():
-            if _coerce_enum(normalized_global.get(field), enum_cls) is None:
-                normalized_global[field] = None
-        normalized_meta = {**metadata_store, "global_attributes": normalized_global}
-
-        problems = validate_metadata(normalized_meta, original_store)
-        diff = build_metadata_diff(original_store, normalized_meta) if original_store else None
-     
         return (
-            extra_global_attrs_children, 
-            extra_attrs_store, 
-            coverage_start, 
-            coverage_end, 
-            vertical_min, 
+            extra_global_attrs_children,
+            extra_attrs_store,
+            coverage_start,
+            coverage_end,
+            vertical_min,
             vertical_max,
             lat_min,
             lat_max,
@@ -306,13 +357,15 @@ def register_callbacks(app):
             format_version,
             site_code,
             platform_code,
-            vars_children, 
-            vars_store, 
+            vars_children,
+            vars_store,
             f"{len(vars_store)} variables",
             dimensions_children,
-            problems, 
-            diff
-            )
+            problems,
+            diff,
+            ready_signal,
+            next_open_store,
+        )
 
     @app.callback(
         Output({'type': 'nc-field-dot', 'field': ALL}, 'style'),
@@ -387,55 +440,25 @@ def register_callbacks(app):
     @app.callback(
         Output({'type': 'nc-field-err', 'field': ALL}, 'children'),
         Output({'type': 'nc-field-wrap', 'field': ALL}, 'className'),
-        Output({'type': 'nc-extra-attr-key-err', 'index': ALL}, 'children'),
-        Output({'type': 'nc-extra-attr-key', 'index': ALL}, 'className'),
-        Output({'type': 'nc-extra-attr-err', 'index': ALL}, 'children'),
-        Output({'type': 'nc-extra-attr-value', 'index': ALL}, 'className'),
-        Output('metadata-ready-store', 'data'),
-        Output('open-metadata-store', 'data', allow_duplicate=True),
         Input('metadata-problems-store', 'data'),
-        Input('metadata-validation-mode', 'data'),
-        Input('current-submission', 'data'),
-        State({'type': 'nc-extra-attr-key', 'index': ALL}, 'id'),
-        State({'type': 'nc-extra-attr-key', 'index': ALL}, 'value'),
-        State('open-metadata-store', 'data'),
-        State('metadata-modal-overlay', 'style'),
+        State('current-submission', 'data'),
         prevent_initial_call=True
     )
-    def update_global_field_errors(
-        problems, mode, submission_id, extra_attr_key_ids, extra_attr_key_values,
-    open_metadata_store, modal_style
-    ):
-        #loud = bool(submission_id) and (mode or {}).get('loud_for') == submission_id
-        #if not loud:
-        #    # Before this submission's first save, only complain about values they actually typed
-        #    problems= [p for p in (problems or []) if p['kind'] != 'missing']
-
-        by_field = global_problems_by_field(problems or [])
+    def update_global_field_errors(problems, submission_id):
+        problems = [
+            p for p in (problems or [])
+            if p.get('_submission_id') in (None, submission_id)
+        ]
+        by_field = global_problems_by_field(problems)
 
         err_fields = [m['id']['field'] for m in ctx.outputs_list[0]]
         wrap_fields = [m['id']['field'] for m in ctx.outputs_list[1]]
-        extra_attr_key_err_ids = [m['id'] for m in ctx.outputs_list[2]]
-        extra_attr_key_class_ids = [m['id'] for m in ctx.outputs_list[3]]
-        extra_attr_err_ids = [m['id'] for m in ctx.outputs_list[4]]
-        extra_attr_value_ids = [m['id'] for m in ctx.outputs_list[5]]
-        extra_attr_keys = {
-            id_['index']: (value or '').strip()
-            for id_, value in zip(extra_attr_key_ids or [], extra_attr_key_values or [])
-        }
-        extra_attr_problems = {}
-        for problem in problems or []:
-            if problem['scope'] != 'global':
-                continue
-            field = problem['field']
-            part = problem.get('field_part') or 'value'
-            extra_attr_problems.setdefault(field, {})[part] = problem
 
         children = []
         for f in err_fields:
             p = by_field.get(f)
-            # A field named only in another problems' also_fields gets the color
-            # but no a duplicate copy of the message
+            # A field named only in another problem's also_fields gets the color
+            # but not a duplicate copy of the message
             children.append(
                 _err_text(
                     p['message'], p['severity'], p.get('link_text'), p.get('link_url')
@@ -443,38 +466,73 @@ def register_callbacks(app):
                 if p and p['field'] == f else []
             )
 
-        classes = []
-        for f in wrap_fields:
-            p = by_field.get(f)
-            classes.append(f"nc-field-wrap is-{p['severity']}" if p else 'nc-field-wrap')
+        classes = [
+            f"nc-field-wrap is-{by_field[f]['severity']}" if by_field.get(f) else 'nc-field-wrap'
+            for f in wrap_fields
+        ]
+        return children, classes
+
+    @app.callback(
+        Output({'type': 'nc-extra-attr-key-err', 'index': ALL}, 'children'),
+        Output({'type': 'nc-extra-attr-key', 'index': ALL}, 'className'),
+        Output({'type': 'nc-extra-attr-err', 'index': ALL}, 'children'),
+        Output({'type': 'nc-extra-attr-value', 'index': ALL}, 'className'),
+        Input('metadata-problems-store', 'data'),
+        Input({'type': 'nc-extra-attr-key', 'index': ALL}, 'value'),
+        State({'type': 'nc-extra-attr-key', 'index': ALL}, 'id'),
+        State('current-submission', 'data'),
+        prevent_initial_call=True
+    )
+    def update_extra_attr_field_errors(
+        problems, extra_attr_key_values, extra_attr_key_ids, submission_id
+    ):
+        if not extra_attr_key_ids or problems is None:
+            raise PreventUpdate
+
+        problems = [
+            p for p in problems
+            if p.get('_submission_id') in (None, submission_id)
+        ]
+        by_field = global_problems_by_field(problems)
+
+        extra_attr_keys = {
+            id_['index']: (value or '').strip()
+            for id_, value in zip(extra_attr_key_ids, extra_attr_key_values or [])
+        }
+        extra_attr_problems = {}
+        for problem in problems:
+            if problem['scope'] != 'global':
+                continue
+            field = problem['field']
+            part = problem.get('field_part') or 'value'
+            extra_attr_problems.setdefault(field, {}).setdefault(part, problem)
+
+        key_err_ids = [m['id'] for m in ctx.outputs_list[0]]
+        key_cls_ids = [m['id'] for m in ctx.outputs_list[1]]
+        val_err_ids = [m['id'] for m in ctx.outputs_list[2]]
+        val_cls_ids = [m['id'] for m in ctx.outputs_list[3]]
 
         extra_attr_key_errors = []
-        for id_ in extra_attr_key_err_ids:
+        for id_ in key_err_ids:
             field = extra_attr_keys.get(id_['index'])
             p = extra_attr_problems.get(field, {}).get('key')
             extra_attr_key_errors.append(
-                _err_text(p['message'], p['severity'])
-                if p else []
+                _err_text(p['message'], p['severity']) if p else []
             )
 
         extra_attr_key_classes = []
-        for id_ in extra_attr_key_class_ids:
+        for id_ in key_cls_ids:
             field = extra_attr_keys.get(id_['index'])
             p = extra_attr_problems.get(field, {}).get('key')
             extra_attr_key_classes.append(
-                f"nc-extra-attr-key is-{p['severity']}"
-                if p else 'nc-extra-attr-key'
+                f"nc-extra-attr-key is-{p['severity']}" if p else 'nc-extra-attr-key'
             )
 
         extra_attr_errors = []
-        for id_ in extra_attr_err_ids:
+        for id_ in val_err_ids:
             field = extra_attr_keys.get(id_['index'])
-            field_problems = extra_attr_problems.get(field)
-            p = (
-                field_problems.get('value')
-                if field_problems is not None
-                else by_field.get(field)
-            )
+            fp = extra_attr_problems.get(field)
+            p = fp.get('value') if fp is not None else by_field.get(field)
             extra_attr_errors.append(
                 _err_text(
                     p['message'], p['severity'], p.get('link_text'), p.get('link_url')
@@ -483,35 +541,17 @@ def register_callbacks(app):
             )
 
         extra_attr_value_classes = []
-        for id_ in extra_attr_value_ids:
+        for id_ in val_cls_ids:
             field = extra_attr_keys.get(id_['index'])
-            field_problems = extra_attr_problems.get(field)
-            p = (
-                field_problems.get('value')
-                if field_problems is not None
-                else by_field.get(field)
-            )
+            fp = extra_attr_problems.get(field)
+            p = fp.get('value') if fp is not None else by_field.get(field)
             extra_attr_value_classes.append(
-                f"nc-extra-attr-value is-{p['severity']}"
-                if p else 'nc-extra-attr-value'
+                f"nc-extra-attr-value is-{p['severity']}" if p else 'nc-extra-attr-value'
             )
-     
-        is_closed = (modal_style or {}).get('display') in (None, 'none')
-        should_open_now = (
-            is_closed
-            and bool(open_metadata_store)
-            and problems is not None
-        )
-        ready_signal = {'ts': time.time()} if should_open_now else no_update
-        next_open_store = None if should_open_now else no_update
 
         return (
-            children,
-            classes,
             extra_attr_key_errors,
             extra_attr_key_classes,
             extra_attr_errors,
             extra_attr_value_classes,
-            ready_signal,
-            next_open_store,
         )
