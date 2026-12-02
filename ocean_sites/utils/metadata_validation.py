@@ -38,6 +38,8 @@ from datetime import datetime
 from dataclasses import dataclass, asdict
 from typing import Any, Optional
 from urllib.parse import quote
+from difflib import get_close_matches
+from collections import Counter
 import xml.etree.ElementTree as ET
 from cf_units import Unit
 from pydantic import ValidationError
@@ -84,7 +86,7 @@ _ISO8601_DURATION_RE = re.compile(
 _OCEANSITES_TIME_UNITS_RE = re.compile(
     r"^(?P<unit>[A-Za-z_]+)\s+since\s+(?P<epoch>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)$"
 )
-_EXTRA_ISO_UTC_FIELDS = {"date_modified", "date_issued", "platform_deployment_date", "platform_recovery_date",}
+_EXTRA_ISO_UTC_FIELDS = {"date_created", "date_modified", "date_issued", "date_update", "platform_deployment_date", "platform_recovery_date","time_coverage_start","time_coverage_end"}
 _EXTRA_ISO_DURATION_FIELDS = {"time_coverage_duration", "time_coverage_resolution"}
 _VARIABLE_ISO_UTC_FIELDS = {"sensor_data_start_date", "sensor_data_end_date"}
 
@@ -196,6 +198,29 @@ _QC_INDICATOR_VALUES = (
     "missing value",
 )
 
+_GLOBAL_VOCAB_RULES = (
+    ("QC_indicator", ("unknown", "excellent", "probably good", "mixed"), True),
+    (
+        "keywords_vocabulary",
+        (
+            "GCMD Science Keywords",
+            "SeaDataNet Parameter Discovery Vocabulary",
+            "AGU Index Terms",
+        ),
+        False,
+    ),
+    ("creator_type", ("person", "group", "institution", "position"), False),
+    ("geospatial_vertical_positive", ("up", "down"), False),
+)
+
+_GLOBAL_VOCAB_MAP = {
+    field: (valid_options, case_insensitive)
+    for field, valid_options, case_insensitive in _GLOBAL_VOCAB_RULES
+}
+
+_CF_CONVENTION_RE = re.compile(r"\bCF-\d+(?:\.\d+)*\b")
+_OCEANSITES_CONVENTION_RE = re.compile(r"\bOceanSITES\b")
+
 _PROCESSING_LEVEL_VALUES = (
     "Raw instrument data",
     "Instrument data that has been converted to geophysical values",
@@ -212,6 +237,11 @@ _PROCESSING_LEVEL_VALUES = (
 
 _DM_FLAG_VALUES = ("R", "P", "D", "M")
 _DM_FLAG_MEANINGS = ("real-time", "provisional", "delayed-mode", "mixed")
+
+_FLAG_SPECS = {
+    "qc": ("QC", dict(zip(_QC_FLAG_VALUES, _QC_FLAG_MEANINGS)), _QC_FLAG_VALUES),
+    "dm": ("DM", dict(zip(_DM_FLAG_VALUES, _DM_FLAG_MEANINGS)), _DM_FLAG_VALUES[:3]),
+}
 
 _HORIZONTAL_COORDINATE_REFERENCE_FRAME = "urn:ogc:def:crs:EPSG::4326"
 _VERTICAL_COORDINATE_REFERENCE_FRAMES = {
@@ -269,6 +299,24 @@ _UNITS_METADATA_TEMPERATURE_VALUES = (
     "temperature: unknown",
 )
 
+_CF_CELL_METHODS = frozenset({
+    "point",
+    "sum",
+    "mean",
+    "maximum",
+    "minimum",
+    "mid_range",
+    "standard_deviation",
+    "variance",
+    "mode",
+    "median",
+})
+
+# Matches `<dim_or_coord>: <method>` while ignoring parenthesized `(<qualifier>: ...)` clauses
+_CELL_METHOD_ENTRY_RE = re.compile(
+    r"(?:^|(?<=\s|\)))([A-Za-z0-9_]+(?:\s*:\s*[A-Za-z0-9_]+)*)\s*:\s*([A-Za-z_]+)"
+)
+
 # Same list save_all_ocean_sites_metadata() casts before insertion. Kept in sync so the validator sees the same types the DB will.
 VARIABLE_STRING_FIELDS = (
     "fill_value", "flag_values", "flag_meanings", "axis", "standard_name", "units"
@@ -286,6 +334,44 @@ _VARIABLE_LABELS = _labels_for(NetcdfVariable)
 _GLOBAL_FIELDS = set(_GLOBAL_LABELS)
 _VARIABLE_FIELDS = set(_VARIABLE_LABELS)
 
+_NON_ATTR_GLOBAL_FIELDS = {"extra_global_attrs", "file_id", "nc_file_id"}
+_TOP_LEVEL_GLOBAL_ATTRS = (
+    set(NetcdfGlobalAttributesSchema.model_fields) - _NON_ATTR_GLOBAL_FIELDS
+)
+
+_NON_ATTR_VAR_FIELDS = {
+    "name", "var_type", "dtype", "dimensions", "extra_attrs", "observed_values", "fill_value",
+}
+_TOP_LEVEL_VARIABLE_ATTRS_BY_TYPE = {
+    vt: set(schema.model_fields) - _NON_ATTR_VAR_FIELDS
+    for vt, schema in _SCHEMA_BY_VAR_TYPE.items()
+}
+
+_CANONICAL_ATTRS_BY_SCOPE = {
+    GLOBAL: (
+        # Conventions
+        "Conventions",
+        # QC & DM
+        "QC_indicator",
+        "data_mode",
+        # Datetimes
+        "date_created",
+        "date_modified",
+        "date_issued",
+        "time_coverage_start",
+        "time_coverage_end",
+        "platform_deployment_date",
+        "platform_recovery_date",
+    ),
+    VARIABLE: (
+        # QC & DM
+        "QC_indicator",
+        "DM_indicator",
+        # Units
+        "units",
+    ),
+}
+
 _BOUND_PAIRS = (
     ("geospatial_lat_min", "geospatial_lat_max", "numeric", ERROR),
     ("geospatial_lon_min", "geospatial_lon_max", "numeric", ERROR),
@@ -293,6 +379,26 @@ _BOUND_PAIRS = (
     ("time_coverage_start", "time_coverage_end", "datetime", ERROR),
     ("platform_deployment_date", "platform_recovery_date", "datetime", WARNING),
 )
+
+# Splits snake_case, SCREAMING_SNAKE, camelCase, PascalCase, and ACRONYMWords
+_ATTR_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+")
+
+_ATTR_TOKEN_SYNONYMS = {
+    # QC & DM
+    "qc": ("quality", "control"),
+    "dm": ("data", "mode"),
+    # Conventions & Units
+    "convention": ("conventions",),
+    "unit": ("units",),
+    # Datetimes
+    "create": ("created",),
+    "creation": ("created",),
+    "update": ("modified",),
+    "updated": ("modified",),
+    "modify": ("modified",),
+    "modification": ("modified",),
+    "issue": ("issued",),
+}
 
 def _singleton_spatial_bounds(current: dict) -> set:
     dimension_sizes = {
@@ -373,12 +479,8 @@ def _cross_field_problems(
                 a_num, b_num = float(a), float(b)
             except (TypeError, ValueError):
                 continue
-            if lo in allow_equal_bounds:
-                invalid_bounds = a_num > b_num
-                msg = "Maximum must be greater than or equal to the minimum"
-            else:
-                invalid_bounds = a_num >= b_num
-                msg = "Maximum must be greater than the minimum"
+            invalid_bounds = a_num > b_num
+            msg = "Maximum must be greater than or equal to the minimum"
 
         if not invalid_bounds:
             continue
@@ -417,8 +519,9 @@ def _extra_datetime_problems(g: dict) -> list:
             continue
 
         val = raw_val.strip() if isinstance(raw_val, str) else raw_val
+        canonical = _resolve_canonical_attr(key, GLOBAL) or key
 
-        if key in _EXTRA_ISO_UTC_FIELDS:
+        if canonical in _EXTRA_ISO_UTC_FIELDS:
             if _parse_iso8601_utc(val) is None:
                 out.append(Problem(
                     scope=GLOBAL,
@@ -431,7 +534,7 @@ def _extra_datetime_problems(g: dict) -> list:
                     invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
                     field_part="value",
                 ))
-        elif key in _EXTRA_ISO_DURATION_FIELDS:
+        elif canonical in _EXTRA_ISO_DURATION_FIELDS:
             if not (isinstance(val, str) and _ISO8601_DURATION_RE.match(val)):
                 out.append(Problem(
                     scope=GLOBAL,
@@ -608,9 +711,38 @@ def _enum_loss_problems(current_globals: dict, original_globals: dict) -> list:
     return problems
 
 # --------------------------------------------------------------
+# Catch if you created an attribute that already exists
+# --------------------------------------------------------------
+def _duplicate_extra_key_problems(
+    raw_keys: list[str],
+    scope: str,
+    var_name: Optional[str] = None,
+) -> list[Problem]:
+    """Flag exact duplicate keys in extra-attribute UI rows before dict() collapses them."""
+    cleaned = [k.strip() for k in (raw_keys or []) if isinstance(k, str) and k.strip()]
+    return [
+        Problem(
+            scope=scope,
+            var_name=var_name,
+            field=key,
+            field_part="key",
+            severity=ERROR,
+            message=(
+                f"Duplicate attribute '{key}' appears {count} times. "
+                "NetCDF files cannot have duplicate attribute names; remove or rename one row."
+            ),
+            invalid_value=key,
+        )
+        for key, count in Counter(cleaned).items()
+        if count > 1
+    ]
+
+# --------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------
-def validate_metadata(current: dict, original: dict = None) -> list:
+def validate_metadata(current: dict, original: dict = None,
+    global_extra_keys: Optional[list[str]] = None,
+    ) -> list:
     """
     Validate a full metadata dict. 'original' is og_netcdf_metadata and is
     optional -- pass it to get the better "your file said X" messages on
@@ -673,9 +805,11 @@ def validate_metadata(current: dict, original: dict = None) -> list:
         globals_clean, GLOBAL
     ):
         add(p)
-    for p in _global_qc_indicator_problems(
-        globals_clean.get("extra_global_attrs")
+    for p in _global_vocabulary_problems(
+        globals_clean
     ):
+        add(p)
+    for p in _duplicate_extra_key_problems(global_extra_keys, GLOBAL):
         add(p)
     for p in _attribute_name_problems(
         globals_clean.get("extra_global_attrs"), GLOBAL
@@ -706,6 +840,10 @@ def validate_metadata(current: dict, original: dict = None) -> list:
     for p in _coordinate_attribute_problems(variables):
         add(p)
     for p in _dimension_order_problems(variables):
+        add(p)
+    for p in _cell_methods_problems(variables):
+        add(p)
+    for p in _data_mode_problems(globals_clean, variables):
         add(p)
 
     return [asdict(p) for p in problems]
@@ -746,7 +884,7 @@ def _validate_variable(var: dict) -> list:
     problems.extend(_dm_indicator_problems(name, cleaned_var))
     problems.extend(_data_variable_name_problems(name, cleaned_var))
     problems.extend(_numeric_attr_problems(cleaned_var))
-    problems.extend(_attribute_name_problems(cleaned_var.get("extra_attrs"), VARIABLE, name))
+    problems.extend(_attribute_name_problems(cleaned_var.get("extra_attrs"), VARIABLE, name, var_type=var_type))
     problems.extend(_temperature_units_metadata_problems(name, cleaned_var))
 
     if var_type == "coordinate":
@@ -772,36 +910,52 @@ def _validate_variable(var: dict) -> list:
     if var_type != "coordinate":
         problems.extend(_sensor_attribute_problems(name, cleaned_var))
         
-    if var_type in ("qc", "dm"):
-        flag_values = tuple(
-            token
-            for value in (cleaned_var.get("flag_values") or "").split(",")
-            for token in value.split()
-        )
-        flag_meanings = tuple((cleaned_var.get("flag_meanings") or "").split())
-        expected_values, expected_meanings = (
-            (_QC_FLAG_VALUES, _QC_FLAG_MEANINGS)
-            if var_type == "qc"
-            else (_DM_FLAG_VALUES, _DM_FLAG_MEANINGS)
-        )
-        if (
-            flag_values
-            and flag_meanings
-            and (flag_values != expected_values or flag_meanings != expected_meanings)
-        ):
-            label = "QC" if var_type == "qc" else "DM"
-            problems.append(Problem(
-                scope=VARIABLE,
-                var_name=name,
-                field="flag_values",
-                severity=WARNING,
-                message=(
-                    f"{label} flag values and meanings must match the required mapping: "
-                    f"{', '.join(expected_values)} maps in order to "
-                    f"{' '.join(expected_meanings)}."
-                ),
-                also_fields=("flag_meanings",),
-            ))
+    if var_type in _FLAG_SPECS:
+        vals = tuple(t for v in (cleaned_var.get("flag_values") or "").split(",") for t in v.split())
+        means = tuple((cleaned_var.get("flag_meanings") or "").split())
+
+        if vals and means:
+            label, expected, required = _FLAG_SPECS[var_type]
+            counts = Counter(vals)  # preserves insertion order and gives O(1) lookups
+
+            extra = [v for v in counts if v not in expected]
+            dups = [v for v, c in counts.items() if c > 1]
+            missing = [v for v in required if v not in counts]
+            len_mismatch = len(vals) != len(means)
+
+            parts = []
+            if extra:
+                extra_str = ", ".join(f'"{v}"' for v in extra)
+                parts.append(f"Unexpected {label} flag_values: {extra_str}.")
+            if dups:
+                dups_str = ", ".join(f'"{v}"' for v in dups)
+                parts.append(f"Duplicate {label} flag_values: {dups_str}.")
+            if missing:
+                missing_str = ", ".join(f'"{v}" ("{expected[v]}")' for v in missing)
+                parts.append(f"Missing required {label} flag(s): {missing_str}.")
+            if len_mismatch:
+                parts.append(
+                    f"{label} flag_values ({len(vals)}) and flag_meanings ({len(means)}) must have the same count."
+                )
+            elif bad := [
+                f'"{v}" should map to "{expected[v]}" not "{m}"'
+                for v, m in zip(vals, means)
+                if v in expected and expected[v] != m
+            ]:
+                parts.append(f"{', '.join(bad)}.")
+
+            if parts:
+                vals_ok = not (extra or dups or missing or len_mismatch)
+                order_only = vals_ok and set(means) == {expected[v] for v in vals}
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="flag_meanings" if vals_ok else "flag_values",
+                    severity=WARNING,
+                    message=" ".join(parts),
+                    valid_options=[" ".join(expected[v] for v in vals)] if vals_ok else None,
+                    also_fields=("flag_values",) if order_only else (() if vals_ok else ("flag_meanings",)),
+                ))
             
     if var_type == "qc":
         raw_dtype = _blank_to_none(cleaned_var.get("dtype"))
@@ -1285,36 +1439,78 @@ def _dimension_order_problems(variables: list[dict]) -> list[Problem]:
 
     return problems
 
-def _global_qc_indicator_problems(global_attrs: dict) -> list[Problem]:
-    if not isinstance(global_attrs, dict) or "QC_indicator" not in global_attrs:
+def _global_vocabulary_problems(g: dict) -> list[Problem]:
+    """Validate OceanSITES §2.2 controlled-vocabulary global attributes and Conventions."""
+    if not isinstance(g, dict):
         return []
 
-    value = global_attrs["QC_indicator"]
-    
-    if isinstance(value, bytes):
-        value = value.decode(errors="replace")
-    if isinstance(value, str):
-        value = value.strip()
+    extra = g.get("extra_global_attrs")
+    extra = extra if isinstance(extra, dict) else {}
 
-    valid_options = ["unknown", "excellent", "probably good", "mixed"]
+    candidates = [
+        (k, _resolve_canonical_attr(k, GLOBAL) or k, v, True)
+        for k, v in extra.items()
+    ]
+    seen_canon = {canon for _, canon, _, _ in candidates}
+    for k, v in g.items():
+        if k == "extra_global_attrs":
+            continue
+        canon = _resolve_canonical_attr(k, GLOBAL) or k
+        if (canon in _GLOBAL_VOCAB_MAP or canon == "Conventions") and canon not in seen_canon:
+            candidates.append((k, canon, v, False))
 
-    if isinstance(value, str) and value.lower() in valid_options:
-        return []
+    problems: list[Problem] = []
+    for field, canonical, raw_val, is_extra in candidates:
+        val = raw_val.decode(errors="replace") if isinstance(raw_val, bytes) else raw_val
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        val = val.strip() if isinstance(val, str) else val
 
-    # Assuming GLOBAL is a constant in your file like VARIABLE is. 
-    # If not, replace GLOBAL with the string "global" or however you define global scope.
-    return [Problem(
-        scope=GLOBAL, 
-        var_name=None, 
-        field="QC_indicator",
-        severity=WARNING,
-        message=(
-            "Global QC_indicator should be one of: "
-            f"{', '.join(valid_options)}."
-        ),
-        invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
-        valid_options=valid_options,
-    )]
+        if canonical in _GLOBAL_VOCAB_MAP:
+            valid_options, case_insensitive = _GLOBAL_VOCAB_MAP[canonical]
+            if isinstance(val, str):
+                matched = (
+                    val.lower() in {opt.lower() for opt in valid_options}
+                    if case_insensitive
+                    else val in valid_options
+                )
+                if matched:
+                    continue
+            problems.append(Problem(
+                scope=GLOBAL,
+                field=field,
+                severity=WARNING,
+                message=(
+                    f"{canonical} should be one of: "
+                    f"{', '.join(repr(opt) for opt in valid_options)} (OceanSITES §2.2)."
+                ),
+                invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                valid_options=list(valid_options),
+                field_part="value" if is_extra else None,
+            ))
+        elif canonical == "Conventions":
+            conv = val if isinstance(val, str) else ""
+            missing = [
+                label for regex, label in (
+                    (_CF_CONVENTION_RE, "'CF-' (e.g. 'CF-1.6')"),
+                    (_OCEANSITES_CONVENTION_RE, "'OceanSITES' (e.g. 'OceanSITES-1.4')"),
+                )
+                if not regex.search(conv)
+            ]
+            if missing:
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field=field,
+                    severity=WARNING,
+                    message=(
+                        f"Conventions should include {' and '.join(missing)} "
+                        "(e.g. 'CF-1.6, OceanSITES-1.4'; OceanSITES §2.2)."
+                    ),
+                    invalid_value=conv or (val if isinstance(val, (int, float, bool)) else None),
+                    field_part="value" if is_extra else None,
+                ))
+
+    return problems
 
 def _thredds_site_code_problems(global_attrs: dict) -> list[Problem]:
     if not isinstance(global_attrs, dict) or "site_code" not in global_attrs:
@@ -1355,54 +1551,130 @@ def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
     if not isinstance(extra_attrs, dict) or "QC_indicator" not in extra_attrs:
         return []
 
-    value = extra_attrs["QC_indicator"]
-    if isinstance(value, bytes):
-        value = value.decode(errors="replace")
-    if isinstance(value, str):
-        value = value.strip()
+    problems = []
+    for field, raw_val in extra_attrs.items():
+        if _resolve_canonical_attr(field, VARIABLE) != "QC_indicator":
+            continue
+        value = raw_val.decode(errors="replace") if isinstance(raw_val, bytes) else raw_val
+        if isinstance(value, str):
+            value = value.strip()
+        if value is None or value == "":
+            continue
+        if isinstance(value, str) and value in _QC_INDICATOR_VALUES:
+            continue
 
-    if isinstance(value, str) and value in _QC_INDICATOR_VALUES:
-        return []
-
-    return [Problem(
-        scope=VARIABLE,
-        var_name=name,
-        field="QC_indicator",
-        severity=WARNING,
-        message=(
-            "QC_indicator should be one of: "
-            f"{', '.join(_QC_INDICATOR_VALUES)}."
-        ),
-        invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
-        valid_options=list(_QC_INDICATOR_VALUES),
-    )]
+        problems.append(Problem(
+            scope=VARIABLE,
+            var_name=name,
+            field=field,
+            severity=WARNING,
+            message=f"QC_indicator should be one of: {', '.join(_QC_INDICATOR_VALUES)}.",
+            invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
+            valid_options=list(_QC_INDICATOR_VALUES),
+            field_part="value",
+        ))
+    return problems
 
 def _dm_indicator_problems(name: str, var: dict) -> list[Problem]:
     extra_attrs = var.get("extra_attrs")
-    if not isinstance(extra_attrs, dict) or "DM_indicator" not in extra_attrs:
+    if not isinstance(extra_attrs, dict):
         return []
 
-    value = extra_attrs["DM_indicator"]
-    if isinstance(value, bytes):
-        value = value.decode(errors="replace")
-    if isinstance(value, str):
-        value = value.strip()
+    problems = []
+    for field, raw_val in extra_attrs.items():
+        if _resolve_canonical_attr(field, VARIABLE) != "DM_indicator":
+            continue
+        value = raw_val.decode(errors="replace") if isinstance(raw_val, bytes) else raw_val
+        if isinstance(value, str):
+            value = value.strip()
+        if value is None or value == "":
+            continue
+        if isinstance(value, str) and value in _DM_FLAG_VALUES:
+            continue
 
-    if isinstance(value, str) and value in _DM_FLAG_VALUES:
-        return []
+        problems.append(Problem(
+            scope=VARIABLE,
+            var_name=name,
+            field=field,
+            severity=WARNING,
+            message=f"DM_indicator should be one of: {', '.join(_DM_FLAG_VALUES)}.",
+            invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
+            valid_options=list(_DM_FLAG_VALUES),
+            field_part="value",
+        ))
+    return problems
 
-    return [Problem(
-        scope=VARIABLE,
-        var_name=name,
-        field="DM_indicator",
-        severity=WARNING,
-        message=(
-            "DM_indicator should be one of: "
-            f"{', '.join(_DM_FLAG_VALUES)}."
-        ),
-        invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
-        valid_options=list(_DM_FLAG_VALUES),
-    )]
+def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Problem]:
+    """OceanSITES Ref Table 4 cross-checks for data_mode, :DM_indicator, and *_DM arrays."""
+    problems: list[Problem] = []
+    sample_modes = set(_DM_FLAG_VALUES[:3])  # {'R', 'P', 'D'}
+    gdm = str((global_attrs or {}).get("data_mode") or "").strip()
+
+    def emit(field: str, msg: str, var_name: str | None = None, severity: str = WARNING, **kw):
+        problems.append(Problem(
+            scope=VARIABLE if var_name else GLOBAL, var_name=var_name,
+            field=field, severity=severity, message=msg, **kw,
+        ))
+
+    dm_vars = {
+        name: v for v in (variables or [])
+        if isinstance(v, dict) and (name := (v.get("name") or "").strip())
+        and (v.get("var_type") == "dm" or (name.upper().endswith("_DM") and len(name) > 3))
+    }
+    dm_names_cf = {k.casefold() for k in dm_vars}
+
+    # 1. Valid :DM_indicator cross-checks (invalid codes are already flagged by _dm_indicator_problems)
+    indicators: dict[str, tuple[str, str, str]] = {}
+    data_modes: set[str] = set()
+    for var in variables or []:
+        if not isinstance(var, dict) or not (name := (var.get("name") or "").strip()):
+            continue
+        extra = var.get("extra_attrs")
+        if not isinstance(extra, dict):
+            continue
+        for key, raw in extra.items():
+            if _resolve_canonical_attr(key, VARIABLE) != "DM_indicator":
+                continue
+            val = (raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw or "")).strip()
+            if val not in _DM_FLAG_VALUES:
+                continue
+            indicators[name.casefold()] = (name, key, val)
+            if var.get("var_type") == "data" and val in sample_modes:
+                data_modes.add(val)
+            if val == "M" and f"{name}_dm".casefold() not in dm_names_cf:
+                emit(key, f"'{name}:{key}' is 'M', but no '{name}_DM' variable exists (OceanSITES Ref Table 4).", name, invalid_value=val, field_part="value")
+            if gdm in sample_modes and val != gdm:
+                emit(key, f"'{name}:{key}' is '{val}', contradicting global data_mode '{gdm}' (OceanSITES Ref Table 4).", name, invalid_value=val, field_part="value")
+
+    # 2. *_DM per-sample observed_values checks
+    for dm_name, dm_var in dm_vars.items():
+        raw_obs = dm_var.get("observed_values")
+        obs = raw_obs if isinstance(raw_obs, (list, tuple, set)) else ([raw_obs] if raw_obs is not None else [])
+        decoded = [x.decode(errors="replace").replace("\x00", "") if isinstance(x, bytes) else x for x in obs]
+        fill = _parse_flag_values(dm_var.get("fill_value") or (dm_var.get("extra_attrs") or {}).get("_FillValue"))
+        samples = _parse_flag_values(decoded) - fill
+        if not samples:
+            continue
+
+        if bad := sorted(samples - sample_modes):
+            m_note = "'M' is only valid in data_mode or :DM_indicator; " if any(s.upper() == "M" for s in bad) else ""
+            bad_str = ", ".join(bad)
+            emit("observed_values", f"'{dm_name}' has invalid sample mode(s): {bad_str}. {m_note}Only 'R', 'P', or 'D' are valid per sample (OceanSITES Ref Table 4).", dm_name, ERROR, invalid_value=bad_str, valid_options=list(_DM_FLAG_VALUES[:3]))
+
+        valid = samples & sample_modes
+        parent_cf = dm_name[:-3].casefold() if dm_name.upper().endswith("_DM") else ""
+        p_name, p_key, p_ind = indicators.get(parent_cf, ("", "DM_indicator", ""))
+        if p_ind in sample_modes and (valid - {p_ind}):
+            emit(p_key, f"'{dm_name}' sample modes {sorted(valid)} contradict '{p_name}:{p_key}' ('{p_ind}').", p_name, invalid_value=p_ind, field_part="value")
+        elif gdm in sample_modes and (valid - {gdm}):
+            emit("data_mode", f"'{dm_name}' sample modes {sorted(valid)} contradict global data_mode '{gdm}' (OceanSITES Ref Table 4).", invalid_value=gdm)
+
+    # 3. Global data_mode == 'M' requires *_DM variables or mixed :DM_indicator values
+    if gdm == "M" and not dm_vars and len(data_modes) < 2:
+        detail = f"':DM_indicator' only uses '{next(iter(data_modes))}'" if data_modes else "no '<PARAM>_DM' variables or mixed ':DM_indicator' values exist"
+        emit("data_mode", f"Global data_mode is 'M' (mixed), but {detail} (OceanSITES Ref Table 4).", invalid_value=gdm)
+
+    return problems
 
 def _parse_flag_values(raw) -> set[str]:
     """Normalize `flag_values` (list, comma, semi-colon,space- or pipe- separated) to comparable strings."""
@@ -2056,15 +2328,25 @@ def _attribute_name_problems(
     extra_attrs: dict | None,
     scope: str,
     var_name: str | None = None,
+    var_type: str | None = None,
 ) -> list[Problem]:
-    """Warn if any attribute name violates CF §2.3 naming conventions."""
+    """Check extra attribute names for CF §2.3 validity, top-level duplicates, and OceanSITES canonical names."""
     problems: list[Problem] = []
     if not extra_attrs:
         return problems
 
+    if scope == GLOBAL:
+        top_level_attrs = _TOP_LEVEL_GLOBAL_ATTRS
+        labels = _GLOBAL_LABELS
+    else:
+        top_level_attrs = _TOP_LEVEL_VARIABLE_ATTRS_BY_TYPE.get(var_type, set())
+        labels = _VARIABLE_LABELS
+
     for attr_name in extra_attrs:
         if attr_name in {"_FillValue"}:
             continue
+
+        # 1. CF §2.3 naming syntax -> hard ERROR
         if not _CF_ATTR_NAME_RE.match(attr_name):
             suggested = re.sub(r"[^A-Za-z0-9_]+", "_", attr_name.strip()).strip("_")
             hint = f" (e.g., '{suggested}')" if suggested and _CF_ATTR_NAME_RE.match(suggested) else ""
@@ -2080,8 +2362,117 @@ def _attribute_name_problems(
                 ),
                 invalid_value=attr_name,
             ))
+            continue
+
+        # 2. Exact duplicate of a dedicated top-level form field -> hard ERROR
+        if attr_name in top_level_attrs:
+            label = labels.get(attr_name, attr_name)
+            problems.append(Problem(
+                scope=scope,
+                var_name=var_name,
+                field=attr_name,
+                field_part="key",
+                severity=ERROR,
+                message=(
+                    f"'{attr_name}' is already managed by the '{label}' field above. "
+                    "Move the value there and remove this duplicate row."
+                ),
+                invalid_value=attr_name,
+            ))
+            continue
+
+        # 3. Alias / miscased / reordered / misspelled canonical name -> WARNING
+        canonical = _resolve_canonical_attr(attr_name, scope)
+        also_fields = ()
+        if canonical and attr_name != canonical:
+            if canonical in top_level_attrs:
+                label = labels.get(canonical, canonical)
+                msg = (
+                    f"'{attr_name}' corresponds to '{canonical}', which is already managed by "
+                    f"the '{label}' field above. Move the value there and remove this row."
+                )
+                valid_options = None
+            elif canonical in extra_attrs:
+                msg = (
+                    f"Both '{attr_name}' and '{canonical}' are present. "
+                    f"Consolidate into '{canonical}' and remove '{attr_name}' "
+                    "(OceanSITES v1.4)."
+                )
+                valid_options = None
+                also_fields = (canonical,)
+            else:
+                msg = (
+                    f"Consider renaming '{attr_name}' to '{canonical}' to match "
+                    "the OceanSITES v1.4 manual."
+                )
+                valid_options = [canonical]
+
+            problems.append(Problem(
+                scope=scope,
+                var_name=var_name,
+                field=attr_name,
+                field_part="key",
+                severity=WARNING,
+                message=msg,
+                invalid_value=attr_name,
+                valid_options=valid_options,
+                also_fields=also_fields,
+            ))
 
     return problems
+
+def _norm_attr(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _token_signature(name: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for raw in _ATTR_TOKEN_RE.findall(name):
+        tok = raw.lower()
+        tokens.extend(_ATTR_TOKEN_SYNONYMS.get(tok, (tok,)))
+    return tuple(sorted(tokens))
+
+
+_TOKEN_LOOKUP = {
+    scope: {_token_signature(c): c for c in canonicals}
+    for scope, canonicals in _CANONICAL_ATTRS_BY_SCOPE.items()
+}
+
+_FLAT_LOOKUP = {
+    scope: {_norm_attr(c): c for c in canonicals}
+    for scope, canonicals in _CANONICAL_ATTRS_BY_SCOPE.items()
+}
+
+
+def _resolve_canonical_attr(attr_name: str, scope: str) -> Optional[str]:
+    """Map miscased, reordered, synonymized, or misspelled keys to OceanSITES canonical names."""
+    if not isinstance(attr_name, str) or not attr_name.strip():
+        return None
+
+    canonicals = _CANONICAL_ATTRS_BY_SCOPE.get(scope, ())
+    if attr_name in canonicals:
+        return attr_name
+
+    # 1. Order- and case-insensitive token match (with tight synonyms)
+    sig = _token_signature(attr_name)
+    if sig in _TOKEN_LOOKUP.get(scope, {}):
+        return _TOKEN_LOOKUP[scope][sig]
+
+    # 2. Smushed lowercase fallback (e.g. 'qcindicator', 'datecreated')
+    flat_lookup = _FLAT_LOOKUP.get(scope, {})
+    flat = _norm_attr(attr_name)
+    if flat in flat_lookup:
+        return flat_lookup[flat]
+
+    # 3. Typo fallback (e.g. 'Convetions', 'QC_indcator')
+    if len(flat) >= 6:
+        known = _GLOBAL_FIELDS if scope == GLOBAL else _VARIABLE_FIELDS
+        if attr_name not in known:
+            hit = get_close_matches(flat, flat_lookup.keys(), n=1, cutoff=0.86)
+            if hit:
+                return flat_lookup[hit[0]]
+
+    return None
 
 def _is_temperature_variable(name: str, var: dict) -> bool:
     if var.get("var_type") in {"qc", "dm", "instrument", "coordinate"}:
@@ -2202,6 +2593,138 @@ def _ancillary_variable_problems(variables: list[dict]) -> list[Problem]:
             ))
     return problems
 
+def _cell_methods_problems(variables: list[dict]) -> list[Problem]:
+    """
+    CF §7.3 / Appendix E & OceanSITES §2.4:
+    Verify every `<name>: <method>` entry in `cell_methods` references an existing
+    dimension or coordinate variable and uses a valid CF Appendix E method.
+    """
+    known_names: set[str] = set()
+    for var in variables or []:
+        if not isinstance(var, dict):
+            continue
+        v_name = var.get("name")
+        if isinstance(v_name, str) and v_name.strip():
+            v_name = v_name.strip()
+            axis_val = str(
+                var.get("axis")
+                or (var.get("extra_attrs") or {}).get("axis")
+                or (var.get("attributes") or {}).get("axis")
+                or ""
+            ).strip().upper()
+            if var.get("var_type") == "coordinate" or axis_val in _AXIS_ORDER:
+                known_names.add(v_name)
+
+        raw_dims = var.get("dimensions")
+        if isinstance(raw_dims, (list, tuple)):
+            dims = [str(d).strip() for d in raw_dims if str(d).strip()]
+        elif isinstance(raw_dims, str):
+            dims = raw_dims.strip().split()
+        else:
+            dims = []
+        known_names.update(dims)
+
+    problems: list[Problem] = []
+    for var in variables or []:
+        if not isinstance(var, dict):
+            continue
+        extra_attrs = var.get("extra_attrs") or {}
+        attributes = var.get("attributes") or {}
+        raw_cm = (
+            var.get("cell_methods")
+            if var.get("cell_methods") is not None
+            else extra_attrs.get("cell_methods")
+            if "cell_methods" in extra_attrs
+            else attributes.get("cell_methods")
+        )
+        if isinstance(raw_cm, bytes):
+            raw_cm = raw_cm.decode(errors="replace")
+        if raw_cm is None or (isinstance(raw_cm, str) and not raw_cm.strip()):
+            continue
+
+        var_name = var.get("name") or "(unnamed)"
+        if not isinstance(raw_cm, str):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="cell_methods",
+                severity=WARNING,
+                message="cell_methods must be a string of '<name>: <method>' entries (CF §7.3).",
+                invalid_value=raw_cm if isinstance(raw_cm, (int, float, bool)) else None,
+            ))
+            continue
+
+        cm_text = raw_cm.strip()
+        # Strip parenthesized qualifiers like `(interval: 1 hour comment: ...)` before parsing entries
+        stripped_text = re.sub(r"\([^)]*\)", " ", cm_text)
+        matches = list(_CELL_METHOD_ENTRY_RE.finditer(stripped_text))
+
+        if not matches:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="cell_methods",
+                severity=WARNING,
+                message=(
+                    f"Invalid cell_methods syntax '{cm_text}'. Expected '<name>: <method>' "
+                    f"(valid CF Appendix E methods: {', '.join(sorted(_CF_CELL_METHODS))}; CF §7.3)."
+                ),
+                invalid_value=cm_text,
+            ))
+            continue
+
+        # Ensure there are no stray non-whitespace/non-parenthesis tokens outside `<name>: <method>` pairs
+        residual = stripped_text
+        for m in reversed(matches):
+            residual = residual[:m.start()] + " " + residual[m.end():]
+        if residual.strip():
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=var_name,
+                field="cell_methods",
+                severity=WARNING,
+                message=(
+                    f"Could not parse all entries in cell_methods '{cm_text}'. "
+                    "Use '<name>: <method>' format separated by spaces (CF §7.3)."
+                ),
+                invalid_value=cm_text,
+            ))
+            continue
+
+        for m in matches:
+            names_part = m.group(1)
+            method = m.group(2).strip().lower()
+
+            for ref_name in (part.strip() for part in names_part.split(":")):
+                if ref_name not in known_names:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=var_name,
+                        field="cell_methods",
+                        severity=WARNING,
+                        message=(
+                            f"'{ref_name}' in cell_methods is not an existing dimension or "
+                            "coordinate variable in the file (CF §7.3)."
+                        ),
+                        invalid_value=ref_name,
+                    ))
+
+            if method not in _CF_CELL_METHODS:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=var_name,
+                    field="cell_methods",
+                    severity=WARNING,
+                    message=(
+                        f"'{m.group(2).strip()}' is not a valid CF Appendix E cell method. "
+                        f"Expected one of: {', '.join(sorted(_CF_CELL_METHODS))} (CF §7.3)."
+                    ),
+                    invalid_value=m.group(2).strip(),
+                    valid_options=sorted(_CF_CELL_METHODS),
+                ))
+
+    return problems
+
 def _processing_level_problems(
     extra_attrs: Any, scope: str, var_name: Optional[str] = None
 ) -> list[Problem]:
@@ -2227,6 +2750,7 @@ def _processing_level_problems(
         ),
         invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
         valid_options=list(_PROCESSING_LEVEL_VALUES),
+        field_part="value",
     )]
 
 def _seavox_collection_url(collection_id: str) -> str:
@@ -2372,13 +2896,21 @@ def _seavox_vocabulary_problems(
             var_name,
         ))
         if recommendation:
+            has_canonical = attribute == "area" and "sea_area" in attributes
+            msg = (
+                "Both 'area' and 'sea_area' are present. Consolidate into 'sea_area' "
+                "and remove 'area' (OceanSITES v1.4)."
+                if has_canonical
+                else recommendation
+            )
             problems.append(Problem(
                 scope=scope,
                 var_name=var_name,
                 field=attribute,
                 severity=WARNING,
-                message=recommendation,
+                message=msg,
                 field_part="key",
+                also_fields=("sea_area",) if has_canonical else (),
             ))
     return problems
 
@@ -2565,6 +3097,7 @@ def _data_variable_name_problems(name: str, var: dict) -> list[Problem]:
     if not units or not isinstance(units, str):
         return problems
     
+    #special cases
     if units.strip().lower() in ["psu", "pss-78"]:
         problems.append(Problem(
             scope=VARIABLE,
@@ -2575,6 +3108,21 @@ def _data_variable_name_problems(name: str, var: dict) -> list[Problem]:
                 f"'{units}' is not a valid CF/UDUNITS unit because salinity is a dimensionless ratio. "
                 "Per CF Conventions, for practical salinity, use '1' or '1e-3' instead."
                 "For absolute salinity, use 'g/kg' (or 'g kg-1')."
+            )
+        ))
+        return problems
+    
+    if units.strip().lower() in ["ntu", "fnu", "ftu"]:
+        problems.append(Problem(
+            scope=VARIABLE,
+            var_name=name,
+            field="units",
+            severity=WARNING,
+            message=(
+                f"'{units}' is not a recognized CF/UDUNITS unit (turbidity units like NTU/FNU/FTU "
+                "depend on optical measurement method/calibration rather than UDUNITS base units). "
+                "Consider using dimensionless '1' (or '1e-3') for CF/UDUNITS compatibility and "
+                "documenting the measurement method/scale in comments or instrument attributes."
             )
         ))
         return problems
@@ -2760,18 +3308,32 @@ def count_problems(problems: list) -> dict:
     }
 
 def global_problems_by_field(problems: list) -> dict:
-    """
-    {field_name: problem}. Fields listed in another problem's 'also_fields'
-    map to that same problem, so they can be highlighted without repeating
-    the message underneath them.
-    """
+    """Top-level global fields only (excludes extra_global_attrs rows)."""
     out = {}
     for p in problems or []:
-        if p["scope"] != GLOBAL:
+        if p["scope"] != GLOBAL or p.get("field_part") is not None:
             continue
         out.setdefault(p["field"], p)
         for other in p.get("also_fields") or ():
             out.setdefault(other, p)
+    return out
+
+
+def global_extra_problems_by_field(problems: list) -> dict:
+    """
+    {attr_name: {'key': problem, 'value': problem}} for extra_global_attrs rows.
+    Keeps `also_fields` on the same `field_part` ('key' -> 'key', 'value' -> 'value').
+    """
+    out: dict = {}
+    for p in problems or []:
+        if p["scope"] != GLOBAL or p.get("field_part") is None:
+            continue
+        part = p["field_part"]
+        for target in (p["field"], *(p.get("also_fields") or ())):
+            slot = out.setdefault(target, {})
+            existing = slot.get(part)
+            if existing is None or (existing["severity"] != ERROR and p["severity"] == ERROR):
+                slot[part] = p
     return out
 
 def variable_problems_by_name(problems: list) -> dict:

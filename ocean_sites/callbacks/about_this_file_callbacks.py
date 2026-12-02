@@ -14,7 +14,8 @@ from ocean_sites.layouts import (
     )
 from ocean_sites.utils import (
     _format_value_for_ui,
-    global_problems_by_field, 
+    global_problems_by_field,
+    global_extra_problems_by_field, 
     validate_metadata,
     build_metadata_diff
     )
@@ -232,13 +233,7 @@ def register_callbacks(app):
             p['_submission_id'] = sub_id
         diff = build_metadata_diff(original_store, normalized_meta) if original_store else None
 
-        by_field = global_problems_by_field(problems)
-        extra_problem_map = {}
-        for p in problems:
-            if p['scope'] != 'global':
-                continue
-            part = p.get('field_part') or 'value'
-            extra_problem_map.setdefault(p['field'], {}).setdefault(part, p)
+        extra_problem_map = global_extra_problems_by_field(problems)
 
         # 2. Extra global attributes (baked with initial key/value problems on frame 1)
         original_extra_global = (
@@ -268,10 +263,7 @@ def register_callbacks(app):
 
         extra_global_attrs_children = []
         for entry in extra_attrs_store:
-            field = entry['key']
-            fp = extra_problem_map.get(field)
-            key_prob = fp.get('key') if fp is not None else None
-            val_prob = fp.get('value') if fp is not None else by_field.get(field)
+            fp = extra_problem_map.get(entry['key']) or {}
             extra_global_attrs_children.append(
                 _extra_attr_row(
                     uid=entry['uid'],
@@ -279,8 +271,8 @@ def register_callbacks(app):
                     value=entry['value'],
                     is_original=entry['is_original'],
                     removed=entry['removed'],
-                    key_problem=key_prob,
-                    value_problem=val_prob,
+                    key_problem=fp.get('key'),
+                    value_problem=fp.get('value'),
                 )
             )
 
@@ -493,19 +485,12 @@ def register_callbacks(app):
             p for p in problems
             if p.get('_submission_id') in (None, submission_id)
         ]
-        by_field = global_problems_by_field(problems)
 
         extra_attr_keys = {
             id_['index']: (value or '').strip()
             for id_, value in zip(extra_attr_key_ids, extra_attr_key_values or [])
         }
-        extra_attr_problems = {}
-        for problem in problems:
-            if problem['scope'] != 'global':
-                continue
-            field = problem['field']
-            part = problem.get('field_part') or 'value'
-            extra_attr_problems.setdefault(field, {}).setdefault(part, problem)
+        extra_attr_problems = global_extra_problems_by_field(problems)
 
         key_err_ids = [m['id'] for m in ctx.outputs_list[0]]
         key_cls_ids = [m['id'] for m in ctx.outputs_list[1]]
@@ -515,15 +500,16 @@ def register_callbacks(app):
         extra_attr_key_errors = []
         for id_ in key_err_ids:
             field = extra_attr_keys.get(id_['index'])
-            p = extra_attr_problems.get(field, {}).get('key')
+            p = (extra_attr_problems.get(field) or {}).get('key')
             extra_attr_key_errors.append(
-                _err_text(p['message'], p['severity']) if p else []
+                _err_text(p['message'], p['severity'])
+                if p and p['field'] == field else []
             )
 
         extra_attr_key_classes = []
         for id_ in key_cls_ids:
             field = extra_attr_keys.get(id_['index'])
-            p = extra_attr_problems.get(field, {}).get('key')
+            p = (extra_attr_problems.get(field) or {}).get('key')
             extra_attr_key_classes.append(
                 f"nc-extra-attr-key is-{p['severity']}" if p else 'nc-extra-attr-key'
             )
@@ -531,8 +517,7 @@ def register_callbacks(app):
         extra_attr_errors = []
         for id_ in val_err_ids:
             field = extra_attr_keys.get(id_['index'])
-            fp = extra_attr_problems.get(field)
-            p = fp.get('value') if fp is not None else by_field.get(field)
+            p = (extra_attr_problems.get(field) or {}).get('value')
             extra_attr_errors.append(
                 _err_text(
                     p['message'], p['severity'], p.get('link_text'), p.get('link_url')
@@ -543,8 +528,7 @@ def register_callbacks(app):
         extra_attr_value_classes = []
         for id_ in val_cls_ids:
             field = extra_attr_keys.get(id_['index'])
-            fp = extra_attr_problems.get(field)
-            p = fp.get('value') if fp is not None else by_field.get(field)
+            p = (extra_attr_problems.get(field) or {}).get('value')
             extra_attr_value_classes.append(
                 f"nc-extra-attr-value is-{p['severity']}" if p else 'nc-extra-attr-value'
             )

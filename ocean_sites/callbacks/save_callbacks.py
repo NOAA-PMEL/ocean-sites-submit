@@ -60,6 +60,21 @@ _WARNING_COUNT_STYLE = {
     'border': '1px solid rgba(247, 180, 79, .45)',
 }
 
+def _active_global_extra_keys(
+    extra_attr_key_ids, extra_attr_key_values, extra_attrs_store
+) -> list[str]:
+    """Return live key strings for non-removed global extra-attribute rows."""
+    removed_uids = {
+        row.get("uid")
+        for row in (extra_attrs_store or [])
+        if isinstance(row, dict) and row.get("removed")
+    }
+    return [
+        val
+        for id_obj, val in zip(extra_attr_key_ids or [], extra_attr_key_values or [])
+        if isinstance(id_obj, dict) and id_obj.get("index") not in removed_uids
+    ]
+
 def register_callbacks(app):
     
     @app.callback(
@@ -361,7 +376,10 @@ def register_callbacks(app):
             no_update, no_update, no_update, no_update, no_update
         )
 
-        problems = validate_metadata(netcdf_metadata_dict, original_parsed_data)
+        global_extra_keys = _active_global_extra_keys(
+            extra_attr_key_ids, extra_attr_key_values, extra_attrs_store
+        )
+        problems = validate_metadata(netcdf_metadata_dict, original_parsed_data, global_extra_keys=global_extra_keys,)
         errors = [p for p in problems if p['severity'] == 'error']
 
         validation_mode = {'loud_for': submission_id}
@@ -512,7 +530,10 @@ def register_callbacks(app):
         return {
             **current_edited_data,
             "global_attributes": global_attributes,
-            "variables": variables
+            "variables": variables,
+            "_global_extra_keys": _active_global_extra_keys(
+                extra_attr_key_ids, extra_attr_key_values, extra_attrs_store
+            ),
         }
         
     @app.callback(
@@ -553,7 +574,7 @@ def register_callbacks(app):
         ):
             raise PreventUpdate
 
-        problems = validate_metadata(current, original)
+        problems = validate_metadata(current, original,global_extra_keys=current.get("_global_extra_keys"),)
         for p in problems:
             p['_submission_id'] = sub_id
         return problems
