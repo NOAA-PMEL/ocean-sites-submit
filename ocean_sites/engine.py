@@ -1,5 +1,5 @@
 from portal_core.engine import PortalEngine
-from ocean_sites.layouts import changes_bar
+from ocean_sites.layouts import changes_bar, modal_header
 from dash import dcc
 
 class Engine(PortalEngine):
@@ -11,6 +11,9 @@ class Engine(PortalEngine):
             {"id": "about_this_file", "label": "Global Attributes", "icon":"🗃️"},
             {"id": "data_variables", "label": "Variables", "icon": "🏷️"}
         ]
+
+    def modal_header_extras(self):
+        return [modal_header.create_modal_filename_badge()]
 
     def modal_after_header(self):
         return [changes_bar.create_changes_bar(), changes_bar.create_changes_ledger()]

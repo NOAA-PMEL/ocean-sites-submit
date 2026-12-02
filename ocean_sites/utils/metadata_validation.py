@@ -79,6 +79,8 @@ _SCHEMA_BY_VAR_TYPE = {
     "instrument": NetcdfInstrumentVariableSchema,
 }
 
+_NC_EXT_RE = re.compile(r"\.nc4?$", re.IGNORECASE)
+
 _ISO8601_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
 _ISO8601_DURATION_RE = re.compile(
     r"^P(?!T?$)(\d+Y)?(\d+M)?(\d+D)?(T(?!$)(\d+H)?(\d+M)?(\d+(?:\.\d+)?S)?)?$"
@@ -742,6 +744,7 @@ def _duplicate_extra_key_problems(
 # --------------------------------------------------------------
 def validate_metadata(current: dict, original: dict = None,
     global_extra_keys: Optional[list[str]] = None,
+    filename: Optional[str] = None,
     ) -> list:
     """
     Validate a full metadata dict. 'original' is og_netcdf_metadata and is
@@ -775,6 +778,17 @@ def validate_metadata(current: dict, original: dict = None,
 
     # Enum-loss first, so its message besats the generic "is reqwuired"
     for p in _enum_loss_problems(globals_clean, original_globals):
+        add(p)
+
+    #Next check that the file name matches OceanSITES specifications
+    resolved_filename = (
+        filename
+        or current.get("filename")
+        or current.get("file_name")
+        or (original or {}).get("filename")
+        or (original or {}).get("file_name")
+    )
+    for p in _filename_problems(globals_clean, resolved_filename):
         add(p)
 
     # Cross-field next-- these run whether or not the field checks pass
@@ -1545,6 +1559,184 @@ def _thredds_site_code_problems(global_attrs: dict) -> list[Problem]:
         )]
         
     return []
+
+def _filename_problems(global_attrs: dict, raw_filename: Any) -> list[Problem]:
+    """OceanSITES §4.1.1 deployment filename check: OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc."""
+    fname = os.path.basename(
+        (raw_filename.decode(errors="replace") if isinstance(raw_filename, bytes) else str(raw_filename or "")).strip()
+    )
+    if not fname:
+        return []
+
+    g = global_attrs or {}
+    extra = g.get("extra_global_attrs") if isinstance(g.get("extra_global_attrs"), dict) else {}
+    problems: list[Problem] = []
+
+    def get_str(key: str) -> tuple[str, bool]:
+        if g.get(key) is not None:
+            v = g[key]
+            return (v.decode(errors="replace") if isinstance(v, bytes) else str(v)).strip(), False
+        if key in extra and extra[key] is not None:
+            v = extra[key]
+            return (v.decode(errors="replace") if isinstance(v, bytes) else str(v)).strip(), True
+        return "", False
+
+    platform_code, _ = get_str("platform_code")
+    data_mode, _ = get_str("data_mode")
+    dep_code, dep_is_extra = get_str("deployment_code")
+
+    # 1. Underscores inside code attributes break '_' filename delimiters
+    for key, val, is_extra in (("platform_code", platform_code, False), ("deployment_code", dep_code, dep_is_extra)):
+        if "_" in val:
+            fixed = val.replace("_", "-")
+            problems.append(Problem(
+                scope=GLOBAL,
+                field=key,
+                severity=WARNING,
+                message=(
+                    f"{key} '{val}' contains '_'. OceanSITES §4.1.1 reserves '_' as the "
+                    f"filename delimiter; use '-' instead (e.g. '{fixed}')."
+                ),
+                invalid_value=val,
+                valid_options=[fixed],
+                field_part="value" if is_extra else None,
+            ))
+
+    # 2. '.nc' extension and 'OS_' prefix
+    if not fname.endswith(".nc"):
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=f"Filename '{fname}' should use a lowercase '.nc' extension (OceanSITES §4.1.1).",
+            invalid_value=fname,
+        ))
+
+    stem = _NC_EXT_RE.sub("", fname)
+    if not stem.startswith("OS_"):
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=(
+                f"Filename '{fname}' must start with 'OS_' and follow "
+                "'OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc' (OceanSITES §4.1.1)."
+            ),
+            invalid_value=fname,
+        ))
+        return problems
+
+    # Keep platform_code intact if it contains '_' so one underscore doesn't cascade into false mismatches
+    rem = stem[3:]
+    tokens = (
+        ["OS", platform_code, *rem[len(platform_code) + 1:].split("_")]
+        if platform_code and "_" in platform_code and rem.startswith(f"{platform_code}_")
+        else stem.split("_")
+    )
+
+    if any(not t for t in tokens):
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=f"Filename '{fname}' contains empty '_'-delimited field(s).",
+            invalid_value=fname,
+        ))
+        return problems
+
+    if len(tokens) < 4:
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=(
+                f"Filename '{fname}' has too few '_'-delimited fields ({len(tokens)}). "
+                "Expected 'OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc' (OceanSITES §4.1.1)."
+            ),
+            invalid_value=fname,
+        ))
+        return problems
+
+    # 3. Extra '_' inside DeploymentCode or PARTX
+    if len(tokens) > 5:
+        dm_hits = [i for i in range(2, len(tokens)) if tokens[i] in _DM_FLAG_VALUES]
+        hint = ""
+        if len(dm_hits) == 1 and dm_hits[0] > 3:
+            bad = "_".join(tokens[2:dm_hits[0]])
+            hint = f" DeploymentCode '{bad}' should use '-' instead of '_' (e.g. '{bad.replace('_', '-')}')."
+        elif len(dm_hits) == 1 and dm_hits[0] == 3:
+            bad = "_".join(tokens[4:])
+            hint = f" PARTX '{bad}' should use '-' instead of '_' (e.g. '{bad.replace('_', '-')}')."
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=(
+                f"Filename '{fname}' has {len(tokens)} '_'-delimited fields (expected 4 or 5: "
+                f"'OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc').{hint} "
+                "Do not use '_' inside fields (OceanSITES §4.1.1)."
+            ),
+            invalid_value=fname,
+        ))
+        return problems
+
+    # 4. Field-by-field cross-checks against global attributes
+    if platform_code and tokens[1] != platform_code:
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=(
+                f"Filename PlatformCode '{tokens[1]}' in '{fname}' does not match "
+                f"global platform_code '{platform_code}' (OceanSITES §4.1.1)."
+            ),
+            invalid_value=tokens[1],
+            also_fields=("platform_code",),
+        ))
+
+    if dep_code and tokens[2] != dep_code:
+        also_dep = ("deployment_code",) if not dep_is_extra and "deployment_code" in _GLOBAL_FIELDS else ()
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="deployment_code" if dep_is_extra else "filename",
+            severity=WARNING,
+            message=(
+                f"Filename DeploymentCode '{tokens[2]}' in '{fname}' does not match "
+                f"deployment_code '{dep_code}' (OceanSITES §4.1.1)."
+            ),
+            invalid_value=dep_code if dep_is_extra else tokens[2],
+            field_part="value" if dep_is_extra else None,
+            also_fields=also_dep,
+        ))
+
+    file_dm = tokens[3]
+    if file_dm not in _DM_FLAG_VALUES:
+        modes_str = ", ".join(_DM_FLAG_VALUES)
+        prod_note = " (product files like LTS/GRD/DPR are not deployment files)" if file_dm in {"LTS", "GRD", "DPR"} else ""
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=(
+                f"Filename DataMode '{file_dm}' in '{fname}' is invalid{prod_note}; "
+                f"expected one of {modes_str} (OceanSITES §4.1.1)."
+            ),
+            invalid_value=file_dm,
+        ))
+    elif data_mode in _DM_FLAG_VALUES and file_dm != data_mode:
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=WARNING,
+            message=(
+                f"Filename DataMode '{file_dm}' in '{fname}' does not match "
+                f"global data_mode '{data_mode}' (OceanSITES §4.1.1)."
+            ),
+            invalid_value=file_dm,
+            also_fields=("data_mode",),
+        ))
+
+    return problems
     
 def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
     extra_attrs = var.get("extra_attrs")

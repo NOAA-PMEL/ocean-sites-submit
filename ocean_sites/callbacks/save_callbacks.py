@@ -20,6 +20,7 @@ from ocean_sites.utils import (
 from ocean_sites.layouts import(
     build_ledger_children,
 )
+from ocean_sites.layouts.modal_header import build_modal_filename_badge
 from ocean_sites.utils.utils import _sanitize_for_json
 from portal_core.constants import (
     _OVERLAY_HIDDEN, 
@@ -164,6 +165,7 @@ def register_callbacks(app):
             ), no_update, no_update
         
         metadata_dict['_submission_id'] = state_current_submission
+        metadata_dict['_filename'] = filename
         load_signal = {**metadata_dict, '_original_dict': metadata_dict}
         
         return metadata_dict, metadata_dict, html.Div(
@@ -172,6 +174,33 @@ def register_callbacks(app):
                 f"Please review metadata in step 3.",
                 style={'color': '#38d9a9', 'fontSize': '12px', 'marginTop': '8px', 'fontWeight': 'bold'},
             ), metadata_dict, load_signal
+
+    @app.callback(
+        Output('modal-filename-badge', 'children'),
+        Output('modal-filename-badge', 'style'),
+        Output('modal-filename-badge', 'title'),
+        Input('metadata-load-signal-store', 'data'),
+        Input('edited-parsed-data-store', 'data'),
+        Input('metadata-problems-store', 'data'),
+        State('current-submission', 'data'),
+        prevent_initial_call=True,
+    )
+    def update_modal_filename_badge(load_signal, edited_data, problems, submission_id):
+        filename = None
+        for store in (edited_data, load_signal):
+            if (
+                isinstance(store, dict)
+                and store.get('_submission_id') in (None, submission_id)
+                and store.get('_filename')
+            ):
+                filename = store['_filename']
+                break
+
+        scoped_problems = [
+            p for p in (problems or [])
+            if p.get('_submission_id') in (None, submission_id)
+        ]
+        return build_modal_filename_badge(filename, scoped_problems)
 
     @app.callback(
         Output('edited-parsed-data-store', 'data', allow_duplicate=True),
@@ -222,13 +251,18 @@ def register_callbacks(app):
                 submission_id=state_current_submission
             )
 
+        df_data = get_data_files(state_current_submission, "data")
+        filename = str(df_data.iloc[-1]['filename']) if not df_data.empty else None
+
         if metadata_dict is None:
-            load_signal = {'_open_modal': True} if should_open else None
+            load_signal = {'_open_modal': True, '_filename': filename, '_submission_id': state_current_submission} if should_open else None
             return {}, {}, load_signal, "", ""
 
         metadata_dict['_submission_id'] = state_current_submission
+        metadata_dict['_filename'] = filename
         if original_dict is not None:
             original_dict['_submission_id'] = state_current_submission
+            original_dict['_filename'] = filename
 
         load_signal = {**metadata_dict, 
                       '_open_modal': should_open,
@@ -379,7 +413,15 @@ def register_callbacks(app):
         global_extra_keys = _active_global_extra_keys(
             extra_attr_key_ids, extra_attr_key_values, extra_attrs_store
         )
-        problems = validate_metadata(netcdf_metadata_dict, original_parsed_data, global_extra_keys=global_extra_keys,)
+        filename = (
+            (edited_parsed_data or {}).get("_filename")
+            or (original_parsed_data or {}).get("_filename")
+        )
+        problems = validate_metadata(netcdf_metadata_dict
+            , original_parsed_data
+            , global_extra_keys=global_extra_keys
+            , filename=filename,
+        )
         errors = [p for p in problems if p['severity'] == 'error']
 
         validation_mode = {'loud_for': submission_id}
