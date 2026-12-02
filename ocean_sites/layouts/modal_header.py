@@ -3,13 +3,15 @@ from dash import html
 _FILENAME_BADGE_BASE_STYLE = {
     'display': 'inline-flex',
     'alignItems': 'center',
-    'gap': '7px',
+    'gap': '9px',
     'position': 'relative',
     'fontFamily': 'monospace',
-    'fontSize': '12.5px',
-    'padding': '5px 12px',
-    'borderRadius': '6px',
-    'maxWidth': '50vw',
+    'fontSize': '17px',
+    'fontWeight': '700',
+    'letterSpacing': '0.01em',
+    'padding': '6px 14px',
+    'borderRadius': '7px',
+    'maxWidth': '55vw',
     'minWidth': 0,
 }
 
@@ -52,15 +54,17 @@ def build_modal_filename_badge(filename, problems=None):
     if not filename:
         return [], {'display': 'none'}, ''
 
-    fname_warnings = [
-        p['message']
-        for p in (problems or [])
-        if p.get('scope') == 'global' and p.get('field') == 'filename'
+    fname_problems = [
+        p for p in (problems or [])
+        if p.get('scope') == 'global'
+        and (p.get('field') == 'filename' or 'filename' in (p.get('also_fields') or ()))
     ]
-    has_warn = bool(fname_warnings)
+    has_error = any(p.get('severity') == 'error' for p in fname_problems)
+    has_warn = bool(fname_problems)
 
+    icon = '✕' if has_error else ('⚠️' if has_warn else '📄')
     children = [
-        html.Span('⚠️' if has_warn else '📄', style={'fontSize': '11px', 'flexShrink': 0}),
+        html.Span(icon, style={'fontSize': '15px', 'flexShrink': 0}),
         html.Span(
             filename,
             style={
@@ -72,25 +76,34 @@ def build_modal_filename_badge(filename, problems=None):
     ]
 
     if has_warn:
+        accent = '#ff4d4d' if has_error else '#f7b44f'
+        bg = '#2a1215' if has_error else 'rgba(247, 180, 79, .1)'
+        border = '1px solid rgba(255, 77, 77, .45)' if has_error else '1px solid rgba(247, 180, 79, .45)'
+        messages = [p['message'] for p in fname_problems]
+
         children.append(
             html.Span(
-                [html.Span(f"⚠️ {msg}", style={'display': 'block'}) for msg in fname_warnings],
+                [html.Span(f"{icon} {msg}", style={'display': 'block'}) for msg in messages],
                 className='nc-field-tooltip',
-                style=_FILENAME_TOOLTIP_STYLE,
+                style={
+                    **_FILENAME_TOOLTIP_STYLE,
+                    'border': border,
+                    'color': accent,
+                },
             )
         )
         style = {
             **_FILENAME_BADGE_BASE_STYLE,
-            'color': '#f7b44f',
-            'backgroundColor': 'rgba(247, 180, 79, .1)',
-            'border': '1px solid rgba(247, 180, 79, .45)',
+            'color': accent,
+            'backgroundColor': bg,
+            'border': border,
             'cursor': 'help',
         }
-        title = f"{filename}\n" + "\n".join(fname_warnings)
+        title = f"{filename}\n" + "\n".join(messages)
     else:
         style = {
             **_FILENAME_BADGE_BASE_STYLE,
-            'color': '#ccc',
+            'color': '#e8e8e8',
             'backgroundColor': '#1a1a1a',
             'border': '1px solid #383838',
             'cursor': 'default',

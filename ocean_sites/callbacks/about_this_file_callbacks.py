@@ -446,17 +446,20 @@ def register_callbacks(app):
         err_fields = [m['id']['field'] for m in ctx.outputs_list[0]]
         wrap_fields = [m['id']['field'] for m in ctx.outputs_list[1]]
 
-        children = []
-        for f in err_fields:
-            p = by_field.get(f)
-            # A field named only in another problem's also_fields gets the color
-            # but not a duplicate copy of the message
-            children.append(
-                _err_text(
-                    p['message'], p['severity'], p.get('link_text'), p.get('link_url')
-                )
-                if p and p['field'] == f else []
-            )
+        direct_by_field: dict[str, list[dict]] = {}
+        for p in problems:
+            if p['scope'] == 'global' and p.get('field_part') is None:
+                bucket = direct_by_field.setdefault(p['field'], [])
+                bucket.append(p)
+                bucket.sort(key=lambda item: 0 if item['severity'] == 'error' else 1)
+
+        children = [
+            [
+                _err_text(p['message'], p['severity'], p.get('link_text'), p.get('link_url'))
+                for p in direct_by_field.get(f, [])
+            ]
+            for f in err_fields
+        ]
 
         classes = [
             f"nc-field-wrap is-{by_field[f]['severity']}" if by_field.get(f) else 'nc-field-wrap'

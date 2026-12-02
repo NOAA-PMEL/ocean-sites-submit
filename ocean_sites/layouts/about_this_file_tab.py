@@ -423,6 +423,13 @@ def create_tab_content():
 
     return html.Div(
         children=[
+            html.Div(
+                id={'type': 'nc-field-err', 'field': 'filename'},
+                className='nc-field-err',
+                style={'marginBottom': '12px'},
+                children=[],
+            ),
+            
             html.H4(
                 'Global Attributes',
                 style={'color': '#e0e0e0', 'marginBottom': '10px'}
@@ -434,13 +441,6 @@ def create_tab_content():
             ),
 
             _global_attr_note(),
-
-            html.Div(
-                id={'type': 'nc-field-err', 'field': 'filename'},
-                className='nc-field-err',
-                style={'marginBottom': '12px'},
-                children=[],
-            ),
 
             # ---- Identification and Conventions ------
 
