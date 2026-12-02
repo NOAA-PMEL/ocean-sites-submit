@@ -876,6 +876,8 @@ def validate_metadata(current: dict, original: dict = None,
         add(p)
     for p in _missing_ancillary_reference_problems(variables):
         add(p)
+    for p in _qc_coverage_problems(variables):
+        add(p)
     for p in _instrument_reference_problems(variables):
         add(p)
     for p in _coordinate_attribute_problems(variables):
@@ -2019,7 +2021,7 @@ def _filename_problems(global_attrs: dict, raw_filename: Any) -> list[Problem]:
     
 def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
     extra_attrs = var.get("extra_attrs")
-    if not isinstance(extra_attrs, dict) or "QC_indicator" not in extra_attrs:
+    if not isinstance(extra_attrs, dict):  # remove: or "QC_indicator" not in extra_attrs
         return []
 
     problems = []
@@ -3842,6 +3844,82 @@ def _missing_ancillary_reference_problems(variables: list[dict]) -> list[Problem
                 f"in '{parent_name}:ancillary_variables'."
             ),
             valid_options=[suggested],
+        ))
+
+    return problems
+
+def _qc_coverage_problems(variables: list[dict]) -> list[Problem]:
+    """
+    OceanSITES §2.5: warn if a data variable has neither <PARAM>:QC_indicator
+    nor a QC variable (unlinked <PARAM>_QC is already handled by
+    _missing_ancillary_reference_problems).
+    """
+    vars_by_cf = {
+        v["name"].strip().casefold(): v
+        for v in (variables or [])
+        if isinstance(v, dict) and isinstance(v.get("name"), str) and v["name"].strip()
+    }
+    if not vars_by_cf:
+        return []
+
+    # Skip bounds or ancillary/coordinate targets that defaulted to var_type == "data"
+    referenced_aux_cf: set[str] = set()
+    for v in vars_by_cf.values():
+        extra = v.get("extra_attrs") if isinstance(v.get("extra_attrs"), dict) else {}
+        for attr in ("bounds", "coordinates"):
+            raw = v.get(attr) or extra.get(attr) or ""
+            if isinstance(raw, bytes):
+                raw = raw.decode(errors="replace")
+            for tok in str(raw).replace(",", " ").split():
+                referenced_aux_cf.add(tok.casefold())
+        for tok in _get_ancillary_list(v):
+            referenced_aux_cf.add(tok.casefold())
+
+    problems: list[Problem] = []
+    for name_cf, var in vars_by_cf.items():
+        if var.get("var_type") != "data" or name_cf in referenced_aux_cf:
+            continue
+
+        name = var["name"].strip()
+
+        # 1. Covered by <PARAM>:QC_indicator
+        extra = var.get("extra_attrs") if isinstance(var.get("extra_attrs"), dict) else {}
+        has_qc_indicator = any(
+            _resolve_canonical_attr(k, VARIABLE) == "QC_indicator"
+            and (
+                k != "QC_indicator"
+                or _blank_to_none(
+                    val.decode(errors="replace") if isinstance(val, bytes) else val
+                ) is not None
+            )
+            for k, val in extra.items()
+        )
+        if has_qc_indicator:
+            continue
+
+        # 2. <PARAM>_QC exists in the file (_missing_ancillary_reference_problems handles linking)
+        if f"{name_cf}_qc" in vars_by_cf:
+            continue
+
+        # 3. Covered by another linked QC variable in ancillary_variables (e.g. shared QC)
+        if any(
+            (target := vars_by_cf.get(tok.casefold())) is not None
+            and (target.get("var_type") == "qc" or tok.upper().endswith("_QC"))
+            for tok in _get_ancillary_list(var)
+        ):
+            continue
+
+        problems.append(Problem(
+            scope=VARIABLE,
+            var_name=name,
+            field="ancillary_variables",
+            severity=WARNING,
+            message=(
+                f"'{name}' has neither '{name}:QC_indicator' nor a '{name}_QC' variable, "
+                f"so it should define '{name}:QC_indicator' or provide a '{name}_QC' variable "
+                "linked in ancillary_variables (OceanSITES §2.5)."
+            ),
+            invalid_value=None,
         ))
 
     return problems
