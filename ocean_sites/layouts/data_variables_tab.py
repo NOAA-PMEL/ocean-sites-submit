@@ -143,7 +143,7 @@ def _var_type_badge(var_type: str):
         'dm': {
             'color': '#63a6ff', 'background': 'rgba(99,166,255,.08)', 'border': '1px solid rgba(99,166,255,.12)'},
         'uncertainty': {
-            'color': '#d58aff', 'background': 'rgba(213,138,255,.08)', 'border': '1px solid rgba(213,138,255,.12)'},
+            'color': '#f472b6', 'background': 'rgba(244,114,182,.08)', 'border': '1px solid rgba(244,114,182,.25)'},
         'instrument': {
             'color': '#cbd5e1', 'background': 'rgba(203,213,225,.08)', 'border': '1px solid rgba(203,213,225,.15)'}
     }

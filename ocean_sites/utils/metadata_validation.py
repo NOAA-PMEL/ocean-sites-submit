@@ -79,6 +79,8 @@ _SCHEMA_BY_VAR_TYPE = {
     "instrument": NetcdfInstrumentVariableSchema,
 }
 
+_NC_EXT_RE = re.compile(r"\.nc4?$", re.IGNORECASE)
+
 _ISO8601_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
 _ISO8601_DURATION_RE = re.compile(
     r"^P(?!T?$)(\d+Y)?(\d+M)?(\d+D)?(T(?!$)(\d+H)?(\d+M)?(\d+(?:\.\d+)?S)?)?$"
@@ -89,6 +91,26 @@ _OCEANSITES_TIME_UNITS_RE = re.compile(
 _EXTRA_ISO_UTC_FIELDS = {"date_created", "date_modified", "date_issued", "date_update", "platform_deployment_date", "platform_recovery_date","time_coverage_start","time_coverage_end"}
 _EXTRA_ISO_DURATION_FIELDS = {"time_coverage_duration", "time_coverage_resolution"}
 _VARIABLE_ISO_UTC_FIELDS = {"sensor_data_start_date", "sensor_data_end_date"}
+
+_DEP_SINGLE_COMPACT_RE = re.compile(
+    r"^(?P<year>(?:19|20)\d{2})(?:(?P<month>0[1-9]|1[0-2])(?P<day>0[1-9]|[12]\d|3[01])?)?$"
+)
+_DEP_RANGE_RE = re.compile(
+    r"^(?P<start>(?:19|20)\d{2}(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?)?)"
+    r"-(?P<end>(?:19|20)\d{2}(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?)?)"
+    r"(?P<suffix>(?:[A-Za-z][A-Za-z0-9_-]*|[-_][A-Za-z0-9_-]+))?$"
+)
+_DEP_ISO_YMD_RE = re.compile(
+    r"^(?P<year>(?:19|20)\d{2})-(?P<month>0[1-9]|1[0-2])-(?P<day>0[1-9]|[12]\d|3[01])"
+    r"(?P<suffix>(?:[A-Za-z][A-Za-z0-9_-]*|[-_][A-Za-z0-9_-]+))?$"
+)
+_DEP_COMPACT_DATE_SUFFIX_RE = re.compile(
+    r"^(?P<date>(?:19|20)\d{2}(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])?)?)"
+    r"(?P<suffix>(?:[A-Za-z][A-Za-z0-9_-]*|[-_][A-Za-z0-9_-]+))?$"
+)
+_LEADING_ISO_DATE_RE = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])-(?P<day>0[1-9]|[12]\d|3[01])"
+)
 
 _FIXED_TIME_UNITS = {
     "s", "sec", "secs", "second", "seconds",
@@ -362,6 +384,11 @@ _CANONICAL_ATTRS_BY_SCOPE = {
         "time_coverage_end",
         "platform_deployment_date",
         "platform_recovery_date",
+        # Cruise & Ship ICES / ExpoCode
+        "platform_deployment_ship_ICES_code",
+        "platform_recovery_ship_ICES_code",
+        "platform_deployment_cruise_ExpoCode",
+        "platform_recovery_cruise_ExpoCode",
     ),
     VARIABLE: (
         # QC & DM
@@ -378,6 +405,14 @@ _BOUND_PAIRS = (
     ("geospatial_vertical_min", "geospatial_vertical_max", "numeric", ERROR),
     ("time_coverage_start", "time_coverage_end", "datetime", ERROR),
     ("platform_deployment_date", "platform_recovery_date", "datetime", WARNING),
+)
+
+_ICES_CODE_RE = re.compile(r"^[A-Z0-9]{4}$")
+_EXPOCODE_RE = re.compile(r"^(?P<ices>[A-Z0-9]{4})(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})$")
+
+_CRUISE_SHIP_PAIRS = (
+    ("platform_deployment_ship_ICES_code", "platform_deployment_cruise_ExpoCode"),
+    ("platform_recovery_ship_ICES_code", "platform_recovery_cruise_ExpoCode"),
 )
 
 # Splits snake_case, SCREAMING_SNAKE, camelCase, PascalCase, and ACRONYMWords
@@ -742,6 +777,7 @@ def _duplicate_extra_key_problems(
 # --------------------------------------------------------------
 def validate_metadata(current: dict, original: dict = None,
     global_extra_keys: Optional[list[str]] = None,
+    filename: Optional[str] = None,
     ) -> list:
     """
     Validate a full metadata dict. 'original' is og_netcdf_metadata and is
@@ -753,19 +789,24 @@ def validate_metadata(current: dict, original: dict = None,
     """
     problems: list = []
     seen: set = set()
+    seen_missing_keys: set = set()
     seen_global_pairs: set[frozenset[str]] = set()
 
     def add(p: Problem):
-        if p.scope == GLOBAL and p.also_fields:
+        if p.scope == GLOBAL and p.also_fields and "filename" not in p.also_fields and p.field != "filename":
             pair = frozenset((p.field, *p.also_fields))
             if pair in seen_global_pairs:
                 return
             seen_global_pairs.add(pair)
 
-        dedup_key = p.key if p.scope == GLOBAL else (p.key, p.message)
+        if p.scope == GLOBAL and p.kind == "missing" and p.key in seen_missing_keys:
+            return
+
+        dedup_key = (p.key, p.message)
         if dedup_key in seen:
             return
         seen.add(dedup_key)
+        seen_missing_keys.add(p.key)
         problems.append(p)
 
     current = current or {}
@@ -775,6 +816,19 @@ def validate_metadata(current: dict, original: dict = None,
 
     # Enum-loss first, so its message besats the generic "is reqwuired"
     for p in _enum_loss_problems(globals_clean, original_globals):
+        add(p)
+
+    #Next check that the file name matches OceanSITES specifications
+    resolved_filename = (
+        filename
+        or current.get("_filename")
+        or current.get("filename")
+        or current.get("file_name")
+        or (original or {}).get("_filename")
+        or (original or {}).get("filename")
+        or (original or {}).get("file_name")
+    )
+    for p in _filename_problems(globals_clean, resolved_filename):
         add(p)
 
     # Cross-field next-- these run whether or not the field checks pass
@@ -801,13 +855,11 @@ def validate_metadata(current: dict, original: dict = None,
         globals_clean.get("extra_global_attrs"), GLOBAL
     ):
         add(p)
-    for p in _seavox_vocabulary_problems(
-        globals_clean, GLOBAL
-    ):
+    for p in _seavox_vocabulary_problems(globals_clean, GLOBAL):
         add(p)
-    for p in _global_vocabulary_problems(
-        globals_clean
-    ):
+    for p in _global_vocabulary_problems(globals_clean):
+        add(p)
+    for p in _ices_and_expocode_problems(globals_clean):
         add(p)
     for p in _duplicate_extra_key_problems(global_extra_keys, GLOBAL):
         add(p)
@@ -834,6 +886,8 @@ def validate_metadata(current: dict, original: dict = None,
     for p in _ancillary_reference_problems(variables):
         add(p)
     for p in _missing_ancillary_reference_problems(variables):
+        add(p)
+    for p in _qc_coverage_problems(variables):
         add(p)
     for p in _instrument_reference_problems(variables):
         add(p)
@@ -1545,10 +1599,440 @@ def _thredds_site_code_problems(global_attrs: dict) -> list[Problem]:
         )]
         
     return []
+
+def _parse_compact_date(raw: str) -> Optional[tuple[int, ...]]:
+    """Parse 'YYYY', 'YYYYMM', or 'YYYYMMDD' into (Y,), (Y, M), or (Y, M, D)."""
+    m = _DEP_SINGLE_COMPACT_RE.match(raw)
+    if not m:
+        return None
+    y = int(m["year"])
+    if m["month"] is None:
+        return (y,)
+    mo = int(m["month"])
+    if m["day"] is None:
+        return (y, mo)
+    d = int(m["day"])
+    try:
+        datetime(y, mo, d)
+    except ValueError:
+        return None
+    return (y, mo, d)
+
+
+def _parse_dep_token(token: str) -> Optional[tuple]:
+    """
+    Parse a filename DeploymentCode into either:
+      - ('range', start_parts, end_parts, suffix)  e.g. '200010-201007', '2000-2010'
+      - ('single', parts, sep, suffix)             e.g. '2024', '2024KEO', '200508', '202306-D1'
+      - None for non-date codes                    e.g. 'DEP01', 'M12', '01'
+    """
+    if m_range := _DEP_RANGE_RE.match(token):
+        start_parts = _parse_compact_date(m_range["start"])
+        end_parts = _parse_compact_date(m_range["end"])
+        if start_parts and end_parts:
+            suffix = (m_range["suffix"] or "").replace("_", "-")
+            return ("range", start_parts, end_parts, suffix)
+
+    if m_iso := _DEP_ISO_YMD_RE.match(token):
+        y, mo, d = int(m_iso["year"]), int(m_iso["month"]), int(m_iso["day"])
+        try:
+            datetime(y, mo, d)
+        except ValueError:
+            return None
+        suffix = (m_iso["suffix"] or "").replace("_", "-")
+        return ("single", (y, mo, d), "-", suffix)
+
+    if m_single := _DEP_COMPACT_DATE_SUFFIX_RE.match(token):
+        parts = _parse_compact_date(m_single["date"])
+        if parts:
+            suffix = (m_single["suffix"] or "").replace("_", "-")
+            return ("single", parts, "", suffix)
+
+    return None
+
+
+def _fmt_date_parts(parts: tuple[int, ...], sep: str = "-") -> str:
+    return sep.join(f"{v:04d}" if i == 0 else f"{v:02d}" for i, v in enumerate(parts))
+
+
+def _parse_any_date(raw: str) -> Optional[datetime]:
+    if not raw:
+        return None
+    dt = _parse_iso8601_utc(raw)
+    if dt is not None:
+        return dt
+    if m := _LEADING_ISO_DATE_RE.match(raw):
+        try:
+            return datetime(int(m["year"]), int(m["month"]), int(m["day"]))
+        except ValueError:
+            return None
+    return None
+
+
+def _dt_matches_parts(dt: Optional[datetime], parts: tuple[int, ...]) -> bool:
+    return dt is not None and (dt.year, dt.month, dt.day)[: len(parts)] == parts
+    
+def _filename_problems(global_attrs: dict, raw_filename: Any) -> list[Problem]:
+    """OceanSITES §4.1.1 deployment filename check: OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc."""
+    fname = os.path.basename(
+        (raw_filename.decode(errors="replace") if isinstance(raw_filename, bytes) else str(raw_filename or "")).strip()
+    )
+    if not fname:
+        return []
+
+    g = global_attrs or {}
+    extra = g.get("extra_global_attrs") if isinstance(g.get("extra_global_attrs"), dict) else {}
+    problems: list[Problem] = []
+
+    def get_str(key: str) -> tuple[str, bool]:
+        if g.get(key) is not None:
+            v = g[key]
+            return (v.decode(errors="replace") if isinstance(v, bytes) else str(v)).strip(), False
+        if key in extra and extra[key] is not None:
+            v = extra[key]
+            return (v.decode(errors="replace") if isinstance(v, bytes) else str(v)).strip(), True
+        return "", False
+
+    platform_code, _ = get_str("platform_code")
+    data_mode, _ = get_str("data_mode")
+    dep_code, dep_is_extra = get_str("deployment_code")
+    time_start, _ = get_str("time_coverage_start")
+    time_end, _ = get_str("time_coverage_end")
+    deploy_date, _ = get_str("platform_deployment_date")
+    recover_date, _ = get_str("platform_recovery_date")
+
+    # 1. Underscores inside code attributes break '_' filename delimiters -> ERROR
+    for key, val, is_extra in (("platform_code", platform_code, False), ("deployment_code", dep_code, dep_is_extra)):
+        if "_" in val:
+            fixed = val.replace("_", "-")
+            problems.append(Problem(
+                scope=GLOBAL,
+                field=key,
+                severity=ERROR,
+                message=(
+                    f"{key} '{val}' contains '_', which OceanSITES reserves as the filename "
+                    f"delimiter, so {key} should use '-' instead (e.g. '{fixed}'; OceanSITES §4.1.1)."
+                ),
+                invalid_value=val,
+                valid_options=[fixed],
+                field_part="value" if is_extra else None,
+            ))
+
+    # 2. '.nc' extension and 'OS_' prefix -> ERROR
+    if not fname.endswith(".nc"):
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=ERROR,
+            message=f"Filename '{fname}' does not end with lowercase '.nc', so the extension should be '.nc' (OceanSITES §4.1.1).",
+            invalid_value=fname,
+        ))
+
+    stem = _NC_EXT_RE.sub("", fname)
+    if not stem.startswith("OS_"):
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=ERROR,
+            message=(
+                f"Filename '{fname}' does not start with 'OS_', so it should follow "
+                "'OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc' (OceanSITES §4.1.1)."
+            ),
+            invalid_value=fname,
+        ))
+        return problems
+
+    rem = stem[3:]
+    tokens = (
+        ["OS", platform_code, *rem[len(platform_code) + 1:].split("_")]
+        if platform_code and "_" in platform_code and rem.startswith(f"{platform_code}_")
+        else stem.split("_")
+    )
+
+    if any(not t for t in tokens):
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=ERROR,
+            message=f"Filename '{fname}' contains empty '_'-delimited field(s), so extra underscores should be removed (OceanSITES §4.1.1).",
+            invalid_value=fname,
+        ))
+        return problems
+
+    if len(tokens) >= 2 and platform_code and tokens[1] != platform_code:
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=ERROR,
+            message=(
+                f"Filename PlatformCode is '{tokens[1]}' in '{fname}', so global platform_code "
+                f"should be '{tokens[1]}' instead of '{platform_code}' (or rename the file; OceanSITES §4.1.1)."
+            ),
+            invalid_value=tokens[1],
+            also_fields=("platform_code",),
+        ))
+
+    if len(tokens) < 4:
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="filename",
+            severity=ERROR,
+            message=(
+                f"Filename '{fname}' has only {len(tokens)} '_'-delimited fields, so it should follow "
+                "'OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc' (OceanSITES §4.1.1)."
+            ),
+            invalid_value=fname,
+        ))
+        return problems
+
+    # 3. Extra '_' inside DeploymentCode (ERROR) or PARTX (WARNING)
+    dep_token: Optional[str] = tokens[2]
+    file_dm: Optional[str] = tokens[3]
+    if len(tokens) > 5:
+        dm_hits = [i for i in range(2, len(tokens)) if tokens[i] in _DM_FLAG_VALUES]
+        if len(dm_hits) == 1:
+            dm_idx = dm_hits[0]
+            dep_token = "_".join(tokens[2:dm_idx])
+            file_dm = tokens[dm_idx]
+            if dm_idx > 3:
+                fixed_dep = dep_token.replace("_", "-")
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field="filename",
+                    severity=ERROR,
+                    message=(
+                        f"Filename DeploymentCode '{dep_token}' has extra '_' delimiters, so it should "
+                        f"use '-' instead (e.g. '{fixed_dep}'; OceanSITES §4.1.1)."
+                    ),
+                    invalid_value=dep_token,
+                ))
+            elif dm_idx == 3:
+                bad_part = "_".join(tokens[4:])
+                fixed_part = bad_part.replace("_", "-")
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field="filename",
+                    severity=WARNING,
+                    message=(
+                        f"Filename PARTX '{bad_part}' contains '_', so it should use '-' instead "
+                        f"(e.g. '{fixed_part}'; OceanSITES §4.1.1)."
+                    ),
+                    invalid_value=bad_part,
+                ))
+        else:
+            dep_token = None
+            file_dm = None
+            problems.append(Problem(
+                scope=GLOBAL,
+                field="filename",
+                severity=ERROR,
+                message=(
+                    f"Filename '{fname}' has {len(tokens)} '_'-delimited fields and an ambiguous DataMode, "
+                    "so it should follow 'OS_[PlatformCode]_[DeploymentCode]_[DataMode](_[PARTX]).nc' "
+                    "without '_' inside codes (OceanSITES §4.1.1)."
+                ),
+                invalid_value=fname,
+            ))
+
+    parsed_dep = _parse_dep_token(dep_token) if dep_token else None
+    
+    # 4a. DeploymentCode vs. global deployment_code -> WARNING
+    if dep_token and dep_code:
+        also_dep = ("deployment_code",) if not dep_is_extra and "deployment_code" in _GLOBAL_FIELDS else ()
+        dep_items = [tok for tok in re.split(r"[\s,]+", dep_code) if tok]
+
+        if len(dep_items) == 1:
+            if dep_token != dep_items[0]:
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field="filename",
+                    severity=WARNING,
+                    message=(
+                        f"Filename DeploymentCode is '{dep_token}' in '{fname}', so deployment_code "
+                        f"should be '{dep_token}' instead of '{dep_code}' (or rename the file; OceanSITES §4.1.1)."
+                    ),
+                    invalid_value=dep_token,
+                    also_fields=also_dep,
+                ))
+        elif len(dep_items) > 1:
+            span_code = f"{dep_items[0]}-{dep_items[-1]}"
+            if dep_token != span_code:
+                if parsed_dep and parsed_dep[0] == "range":
+                    _, start_parts, end_parts, _ = parsed_dep
+                    first_p = _parse_dep_token(dep_items[0])
+                    last_p = _parse_dep_token(dep_items[-1])
+                    first_parts = first_p[1] if first_p and first_p[0] == "single" else None
+                    last_parts = last_p[1] if last_p and last_p[0] == "single" else None
+
+                    first_bad = (
+                        first_parts is not None
+                        and first_parts[: min(len(first_parts), len(start_parts))]
+                        != start_parts[: min(len(first_parts), len(start_parts))]
+                    )
+                    last_bad = (
+                        last_parts is not None
+                        and last_parts[: min(len(last_parts), len(end_parts))]
+                        != end_parts[: min(len(last_parts), len(end_parts))]
+                    )
+                    if first_bad or last_bad:
+                        problems.append(Problem(
+                            scope=GLOBAL,
+                            field="filename",
+                            severity=WARNING,
+                            message=(
+                                f"Filename DeploymentCode '{dep_token}' spans {_fmt_date_parts(start_parts)} to "
+                                f"{_fmt_date_parts(end_parts)}, while deployment_code spans '{dep_items[0]}' to "
+                                f"'{dep_items[-1]}', so both should cover the same deployment range (OceanSITES §4.1.1)."
+                            ),
+                            invalid_value=dep_token,
+                            also_fields=also_dep,
+                        ))
+                else:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field="filename",
+                        severity=WARNING,
+                        message=(
+                            f"deployment_code lists {len(dep_items)} deployments ('{dep_items[0]}' ... '{dep_items[-1]}'), "
+                            f"so filename DeploymentCode should use a range (e.g. '{span_code}') instead of '{dep_token}' "
+                            "(OceanSITES §4.1.1)."
+                        ),
+                        invalid_value=dep_token,
+                        also_fields=also_dep,
+                    ))
+
+    # 4b. DeploymentCode date / date-range alignment -> WARNING
+    if parsed_dep:
+        start_dt = _parse_any_date(time_start)
+        deploy_dt = _parse_any_date(deploy_date)
+        end_dt = _parse_any_date(time_end)
+        recover_dt = _parse_any_date(recover_date)
+
+        if parsed_dep[0] == "single":
+            _, parts, sep, suffix = parsed_dep
+            if (start_dt or deploy_dt) and not (
+                _dt_matches_parts(start_dt, parts) or _dt_matches_parts(deploy_dt, parts)
+            ):
+                ref_dt, ref_field, ref_raw = (
+                    (start_dt, "time_coverage_start", time_start)
+                    if start_dt is not None
+                    else (deploy_dt, "platform_deployment_date", deploy_date)
+                )
+                dep_iso = _fmt_date_parts(parts)
+                expected_tok = _fmt_date_parts((ref_dt.year, ref_dt.month, ref_dt.day)[: len(parts)], sep) + suffix
+                verb = "be on" if len(parts) == 3 else "fall in"
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field="filename",
+                    severity=WARNING,
+                    message=(
+                        f"Filename DeploymentCode '{dep_token}' indicates {dep_iso}, while {ref_field} is "
+                        f"'{ref_raw}', so {ref_field} should {verb} {dep_iso} or the filename should use "
+                        f"'{expected_tok}' (OceanSITES §4.1.1)."
+                    ),
+                    invalid_value=dep_token,
+                    also_fields=("time_coverage_start",) if ref_field == "time_coverage_start" else (),
+                ))
+
+        elif parsed_dep[0] == "range":
+            _, start_parts, end_parts, suffix = parsed_dep
+            common = min(len(start_parts), len(end_parts))
+            if start_parts[:common] > end_parts[:common]:
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field="filename",
+                    severity=WARNING,
+                    message=(
+                        f"Filename DeploymentCode '{dep_token}' has start {_fmt_date_parts(start_parts)} "
+                        f"after end {_fmt_date_parts(end_parts)}, so the filename date range should be "
+                        "chronological (OceanSITES §4.1.1)."
+                    ),
+                    invalid_value=dep_token,
+                ))
+            else:
+                if (start_dt or deploy_dt) and not (
+                    _dt_matches_parts(start_dt, start_parts) or _dt_matches_parts(deploy_dt, start_parts)
+                ):
+                    ref_dt, ref_field, ref_raw = (
+                        (start_dt, "time_coverage_start", time_start)
+                        if start_dt is not None
+                        else (deploy_dt, "platform_deployment_date", deploy_date)
+                    )
+                    start_iso = _fmt_date_parts(start_parts)
+                    exp_start = _fmt_date_parts((ref_dt.year, ref_dt.month, ref_dt.day)[: len(start_parts)], "")
+                    exp_range = f"{exp_start}-{_fmt_date_parts(end_parts, '')}{suffix}"
+                    verb = "be on" if len(start_parts) == 3 else "fall in"
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field="filename",
+                        severity=WARNING,
+                        message=(
+                            f"Filename DeploymentCode '{dep_token}' starts at {start_iso}, while {ref_field} is "
+                            f"'{ref_raw}', so {ref_field} should {verb} {start_iso} or the filename should use "
+                            f"'{exp_range}' (OceanSITES §4.1.1)."
+                        ),
+                        invalid_value=dep_token,
+                        also_fields=("time_coverage_start",) if ref_field == "time_coverage_start" else (),
+                    ))
+
+                if (end_dt or recover_dt) and not (
+                    _dt_matches_parts(end_dt, end_parts) or _dt_matches_parts(recover_dt, end_parts)
+                ):
+                    ref_dt, ref_field, ref_raw = (
+                        (end_dt, "time_coverage_end", time_end)
+                        if end_dt is not None
+                        else (recover_dt, "platform_recovery_date", recover_date)
+                    )
+                    end_iso = _fmt_date_parts(end_parts)
+                    exp_end = _fmt_date_parts((ref_dt.year, ref_dt.month, ref_dt.day)[: len(end_parts)], "")
+                    exp_range = f"{_fmt_date_parts(start_parts, '')}-{exp_end}{suffix}"
+                    verb = "be on" if len(end_parts) == 3 else "fall in"
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field="filename",
+                        severity=WARNING,
+                        message=(
+                            f"Filename DeploymentCode '{dep_token}' ends at {end_iso}, while {ref_field} is "
+                            f"'{ref_raw}', so {ref_field} should {verb} {end_iso} or the filename should use "
+                            f"'{exp_range}' (OceanSITES §4.1.1)."
+                        ),
+                        invalid_value=dep_token,
+                        also_fields=("time_coverage_end",) if ref_field == "time_coverage_end" else (),
+                    ))
+
+    # 4c. DataMode check -> ERROR
+    if file_dm is not None:
+        if file_dm not in _DM_FLAG_VALUES:
+            modes_str = ", ".join(_DM_FLAG_VALUES)
+            prod_note = " (product files like LTS/GRD/DPR are not deployment files)" if file_dm in {"LTS", "GRD", "DPR"} else ""
+            problems.append(Problem(
+                scope=GLOBAL,
+                field="filename",
+                severity=ERROR,
+                message=(
+                    f"Filename DataMode '{file_dm}' in '{fname}' is invalid{prod_note}, "
+                    f"so it should be one of {modes_str} (OceanSITES §4.1.1)."
+                ),
+                invalid_value=file_dm,
+            ))
+        elif data_mode in _DM_FLAG_VALUES and file_dm != data_mode:
+            problems.append(Problem(
+                scope=GLOBAL,
+                field="filename",
+                severity=ERROR,
+                message=(
+                    f"Filename DataMode is '{file_dm}' in '{fname}', so global data_mode "
+                    f"should be '{file_dm}' instead of '{data_mode}' (or rename the file; OceanSITES §4.1.1)."
+                ),
+                invalid_value=file_dm,
+                also_fields=("data_mode",),
+            ))
+
+    return problems
     
 def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
     extra_attrs = var.get("extra_attrs")
-    if not isinstance(extra_attrs, dict) or "QC_indicator" not in extra_attrs:
+    if not isinstance(extra_attrs, dict):  # remove: or "QC_indicator" not in extra_attrs
         return []
 
     problems = []
@@ -1610,11 +2094,13 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
     sample_modes = set(_DM_FLAG_VALUES[:3])  # {'R', 'P', 'D'}
     gdm = str((global_attrs or {}).get("data_mode") or "").strip()
 
-    def emit(field: str, msg: str, var_name: str | None = None, severity: str = WARNING, **kw):
-        problems.append(Problem(
-            scope=VARIABLE if var_name else GLOBAL, var_name=var_name,
-            field=field, severity=severity, message=msg, **kw,
-        ))
+    def _join_modes(modes: set[str]) -> str:
+        items = [f"'{m}'" for m in sorted(modes)]
+        if len(items) == 1:
+            return f"only {items[0]} data mode"
+        if len(items) == 2:
+            return f"both {items[0]} and {items[1]} data modes"
+        return f"{', '.join(items[:-1])}, and {items[-1]} data modes"
 
     dm_vars = {
         name: v for v in (variables or [])
@@ -1623,9 +2109,12 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
     }
     dm_names_cf = {k.casefold() for k in dm_vars}
 
-    # 1. Valid :DM_indicator cross-checks (invalid codes are already flagged by _dm_indicator_problems)
+    agg_modes: set[str] = set()
+    has_m_indicator = False
+    unobserved_dm = False
+
+    # 1. Per-variable :DM_indicator checks + collect indicator modes
     indicators: dict[str, tuple[str, str, str]] = {}
-    data_modes: set[str] = set()
     for var in variables or []:
         if not isinstance(var, dict) or not (name := (var.get("name") or "").strip()):
             continue
@@ -1639,14 +2128,25 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
             if val not in _DM_FLAG_VALUES:
                 continue
             indicators[name.casefold()] = (name, key, val)
-            if var.get("var_type") == "data" and val in sample_modes:
-                data_modes.add(val)
-            if val == "M" and f"{name}_dm".casefold() not in dm_names_cf:
-                emit(key, f"'{name}:{key}' is 'M', but no '{name}_DM' variable exists (OceanSITES Ref Table 4).", name, invalid_value=val, field_part="value")
-            if gdm in sample_modes and val != gdm:
-                emit(key, f"'{name}:{key}' is '{val}', contradicting global data_mode '{gdm}' (OceanSITES Ref Table 4).", name, invalid_value=val, field_part="value")
+            if val in sample_modes:
+                agg_modes.add(val)
+            elif val == "M":
+                has_m_indicator = True
+                if f"{name}_dm".casefold() not in dm_names_cf:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field=key,
+                        severity=WARNING,
+                        message=(
+                            f"'{name}:{key}' is 'M', so a '{name}_DM' variable is required "
+                            "to record per-sample data modes (OceanSITES Ref Table 4)."
+                        ),
+                        invalid_value=val,
+                        field_part="value",
+                    ))
 
-    # 2. *_DM per-sample observed_values checks
+    # 2. Per-variable *_DM sample checks + collect sample modes
     for dm_name, dm_var in dm_vars.items():
         raw_obs = dm_var.get("observed_values")
         obs = raw_obs if isinstance(raw_obs, (list, tuple, set)) else ([raw_obs] if raw_obs is not None else [])
@@ -1654,25 +2154,90 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
         fill = _parse_flag_values(dm_var.get("fill_value") or (dm_var.get("extra_attrs") or {}).get("_FillValue"))
         samples = _parse_flag_values(decoded) - fill
         if not samples:
+            unobserved_dm = True
             continue
 
         if bad := sorted(samples - sample_modes):
-            m_note = "'M' is only valid in data_mode or :DM_indicator; " if any(s.upper() == "M" for s in bad) else ""
-            bad_str = ", ".join(bad)
-            emit("observed_values", f"'{dm_name}' has invalid sample mode(s): {bad_str}. {m_note}Only 'R', 'P', or 'D' are valid per sample (OceanSITES Ref Table 4).", dm_name, ERROR, invalid_value=bad_str, valid_options=list(_DM_FLAG_VALUES[:3]))
+            bad_quoted = ", ".join(f"'{b}'" for b in bad)
+            m_note = " ('M' is only valid in data_mode or :DM_indicator)" if any(s.upper() == "M" for s in bad) else ""
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=dm_name,
+                field="observed_values",
+                severity=ERROR,
+                message=(
+                    f"'{dm_name}' contains invalid per-sample data mode(s) {bad_quoted}{m_note}, "
+                    "so sample values should use only 'R', 'P', or 'D' (OceanSITES Ref Table 4)."
+                ),
+                invalid_value=", ".join(bad),
+                valid_options=list(_DM_FLAG_VALUES[:3]),
+            ))
 
         valid = samples & sample_modes
+        agg_modes.update(valid)
+
         parent_cf = dm_name[:-3].casefold() if dm_name.upper().endswith("_DM") else ""
         p_name, p_key, p_ind = indicators.get(parent_cf, ("", "DM_indicator", ""))
         if p_ind in sample_modes and (valid - {p_ind}):
-            emit(p_key, f"'{dm_name}' sample modes {sorted(valid)} contradict '{p_name}:{p_key}' ('{p_ind}').", p_name, invalid_value=p_ind, field_part="value")
-        elif gdm in sample_modes and (valid - {gdm}):
-            emit("data_mode", f"'{dm_name}' sample modes {sorted(valid)} contradict global data_mode '{gdm}' (OceanSITES Ref Table 4).", invalid_value=gdm)
+            expected_ind = "M" if len(valid) > 1 else next(iter(valid))
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=p_name,
+                field=p_key,
+                severity=WARNING,
+                message=(
+                    f"'{dm_name}' uses {_join_modes(valid)}, so '{p_name}:{p_key}' should be "
+                    f"'{expected_ind}' instead of '{p_ind}' (OceanSITES Ref Table 4)."
+                ),
+                invalid_value=p_ind,
+                valid_options=[expected_ind],
+                field_part="value",
+            ))
 
-    # 3. Global data_mode == 'M' requires *_DM variables or mixed :DM_indicator values
-    if gdm == "M" and not dm_vars and len(data_modes) < 2:
-        detail = f"':DM_indicator' only uses '{next(iter(data_modes))}'" if data_modes else "no '<PARAM>_DM' variables or mixed ':DM_indicator' values exist"
-        emit("data_mode", f"Global data_mode is 'M' (mixed), but {detail} (OceanSITES Ref Table 4).", invalid_value=gdm)
+    # 3. Aggregate check for global data_mode across all variables
+    if gdm in sample_modes and ((agg_modes - {gdm}) or has_m_indicator):
+        expected = "M" if (len(agg_modes) > 1 or has_m_indicator) else next(iter(agg_modes))
+        obs_phrase = (
+            f"use {_join_modes(agg_modes)}"
+            if agg_modes and not (len(agg_modes) == 1 and has_m_indicator)
+            else "include mixed ('M') data modes"
+        )
+        problems.append(Problem(
+            scope=GLOBAL,
+            field="data_mode",
+            severity=WARNING,
+            message=(
+                f"Variables in this file {obs_phrase}, so global data_mode should be "
+                f"'{expected}' instead of '{gdm}' (OceanSITES Ref Table 4)."
+            ),
+            invalid_value=gdm,
+            valid_options=[expected],
+        ))
+    elif gdm == "M" and not unobserved_dm and not has_m_indicator and len(agg_modes) < 2:
+        if len(agg_modes) == 1:
+            only = next(iter(agg_modes))
+            problems.append(Problem(
+                scope=GLOBAL,
+                field="data_mode",
+                severity=WARNING,
+                message=(
+                    f"Variables in this file use only '{only}' data mode, so global data_mode "
+                    f"should be '{only}' instead of 'M' (OceanSITES Ref Table 4)."
+                ),
+                invalid_value=gdm,
+                valid_options=[only],
+            ))
+        elif not dm_vars:
+            problems.append(Problem(
+                scope=GLOBAL,
+                field="data_mode",
+                severity=WARNING,
+                message=(
+                    "No '<PARAM>_DM' variables or mixed ':DM_indicator' attributes exist in this file, "
+                    "so global data_mode should not be 'M' (OceanSITES Ref Table 4)."
+                ),
+                invalid_value=gdm,
+            ))
 
     return problems
 
@@ -2593,6 +3158,209 @@ def _ancillary_variable_problems(variables: list[dict]) -> list[Problem]:
             ))
     return problems
 
+def _ices_and_expocode_problems(global_attrs: dict) -> list[Problem]:
+    """
+    OceanSITES §2.2:
+    - Validate platform_{deployment,recovery}_ship_ICES_code against SeaVoX C17.
+    - Validate platform_{deployment,recovery}_cruise_ExpoCode format (<4-char ICES><YYYYMMDD>)
+      and check its 4-char ICES prefix against C17 and *_ship_ICES_code when present.
+    """
+    if not isinstance(global_attrs, dict):
+        return []
+
+    extra = global_attrs.get("extra_global_attrs")
+    extra = extra if isinstance(extra, dict) else {}
+
+    def get_attr(canonical: str) -> tuple[str, str, bool]:
+        """Return (actual_key, stripped_value, is_extra)."""
+        if canonical in global_attrs and global_attrs.get(canonical) is not None:
+            raw = global_attrs[canonical]
+            val = (raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)).strip()
+            return canonical, val, False
+        for k, raw in extra.items():
+            if (_resolve_canonical_attr(k, GLOBAL) or k) == canonical and raw is not None:
+                val = (raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)).strip()
+                return k, val, True
+        return canonical, "", False
+
+    resolved = {
+        canon: get_attr(canon)
+        for pair in _CRUISE_SHIP_PAIRS
+        for canon in pair
+    }
+    if not any(val for _, val, _ in resolved.values()):
+        return []
+
+    valid_c17_ids, vocab_notice = _get_seavox_preferred_labels("C17")
+    link_text = "ICES Platform Codes (C17) vocabulary"
+    link_url = _seavox_collection_url("C17")
+
+    problems: list[Problem] = []
+
+    for ship_canon, expo_canon in _CRUISE_SHIP_PAIRS:
+        ship_field, ship_val, ship_is_extra = resolved[ship_canon]
+        expo_field, expo_val, expo_is_extra = resolved[expo_canon]
+        ship_code_norm: Optional[str] = None
+        expo_ices_norm: Optional[str] = None
+
+        # 1. *_ship_ICES_code
+        if ship_val:
+            ship_upper = ship_val.upper()
+            if not _ICES_CODE_RE.match(ship_upper):
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field=ship_field,
+                    severity=WARNING,
+                    message=(
+                        f"{ship_field} '{ship_val}' is not a 4-character ICES ship code, "
+                        f"so it should be a 4-character alphanumeric code from the {link_text} "
+                        "(e.g. '33RO'; OceanSITES §2.2)."
+                    ),
+                    invalid_value=ship_val,
+                    link_text=link_text,
+                    link_url=link_url,
+                    field_part="value" if ship_is_extra else None,
+                ))
+            else:
+                ship_code_norm = ship_upper
+                if ship_val != ship_upper:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=ship_field,
+                        severity=WARNING,
+                        message=(
+                            f"{ship_field} '{ship_val}' is not uppercase, so it should be "
+                            f"'{ship_upper}' (OceanSITES §2.2)."
+                        ),
+                        invalid_value=ship_val,
+                        valid_options=[ship_upper],
+                        field_part="value" if ship_is_extra else None,
+                    ))
+                if valid_c17_ids is None:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=ship_field,
+                        severity=WARNING,
+                        message=f"Could not check {ship_field} against the {link_text}. {vocab_notice or ''}".strip(),
+                        invalid_value=ship_val,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if ship_is_extra else None,
+                    ))
+                elif ship_upper not in valid_c17_ids:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=ship_field,
+                        severity=WARNING,
+                        message=(
+                            f"ICES ship code '{ship_upper}' in {ship_field} was not found in the active "
+                            f"{link_text}, so verify it against C17 (OceanSITES §2.2)."
+                        ),
+                        invalid_value=ship_upper,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if ship_is_extra else None,
+                    ))
+
+        # 2. *_cruise_ExpoCode
+        if expo_val:
+            expo_upper = expo_val.upper()
+            m = _EXPOCODE_RE.match(expo_upper)
+            if not m:
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field=expo_field,
+                    severity=WARNING,
+                    message=(
+                        f"{expo_field} '{expo_val}' does not match '<4-char ICES code><YYYYMMDD>', "
+                        "so it should combine the 4-character ICES ship code and cruise start date "
+                        "(e.g. '33RO20200615'; OceanSITES §2.2)."
+                    ),
+                    invalid_value=expo_val,
+                    link_text=link_text,
+                    link_url=link_url,
+                    field_part="value" if expo_is_extra else None,
+                ))
+            else:
+                ices_part = m.group("ices")
+                y, mo, d = int(m.group("year")), int(m.group("month")), int(m.group("day"))
+                expo_ices_norm = ices_part
+
+                try:
+                    datetime(y, mo, d)
+                except ValueError:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=(
+                            f"Date '{m.group('year')}{m.group('month')}{m.group('day')}' in {expo_field} "
+                            f"'{expo_val}' is not a valid calendar date, so it should use a valid YYYYMMDD "
+                            "cruise start date (OceanSITES §2.2)."
+                        ),
+                        invalid_value=expo_val,
+                        field_part="value" if expo_is_extra else None,
+                    ))
+
+                if expo_val != expo_upper:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=(
+                            f"{expo_field} '{expo_val}' is not uppercase, so it should be "
+                            f"'{expo_upper}' (OceanSITES §2.2)."
+                        ),
+                        invalid_value=expo_val,
+                        valid_options=[expo_upper],
+                        field_part="value" if expo_is_extra else None,
+                    ))
+
+                if valid_c17_ids is None:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=f"Could not check {expo_field} against the {link_text}. {vocab_notice or ''}".strip(),
+                        invalid_value=expo_val,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if expo_is_extra else None,
+                    ))
+                elif ices_part not in valid_c17_ids:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=(
+                            f"ICES prefix '{ices_part}' in {expo_field} '{expo_val}' was not found in "
+                            f"the active {link_text}, so verify the 4-character ship code (OceanSITES §2.2)."
+                        ),
+                        invalid_value=ices_part,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if expo_is_extra else None,
+                    ))
+
+        # 3. Cross-check ExpoCode prefix against *_ship_ICES_code
+        if ship_code_norm and expo_ices_norm and ship_code_norm != expo_ices_norm:
+            same_container = ship_is_extra == expo_is_extra
+            problems.append(Problem(
+                scope=GLOBAL,
+                field=expo_field,
+                severity=WARNING,
+                message=(
+                    f"{expo_field} '{expo_val}' starts with ICES code '{expo_ices_norm}', while "
+                    f"{ship_field} is '{ship_val}', so both should reference the same 4-character "
+                    "ICES ship code (OceanSITES §2.2)."
+                ),
+                invalid_value=expo_val,
+                also_fields=(ship_field,) if same_container else (),
+                field_part="value" if expo_is_extra else None,
+            ))
+
+    return problems
+
 def _cell_methods_problems(variables: list[dict]) -> list[Problem]:
     """
     CF §7.3 / Appendix E & OceanSITES §2.4:
@@ -2782,7 +3550,7 @@ def _get_seavox_preferred_labels(collection_id: str) -> tuple[frozenset[str] | N
             data = json.load(f)
 
         # Slimmed L22 format is {L22_ID: prefLabel}; return the IDs directly for L22
-        if collection_id == "L22" and isinstance(data, dict) and "@graph" not in data:
+        if collection_id in {"L22", "C17"} and isinstance(data, dict) and "@graph" not in data:
             ids = {_normalize_l22_id(k) for k in data if isinstance(k, str) and k.strip()}
             if not ids:
                 return None, f"Local SeaVoX {collection_id} file contains no valid IDs."
@@ -2946,42 +3714,46 @@ def _get_thredds_site_codes() -> set[str]:
     except Exception as e:
         print(f"THREDDS LOCAL READ ERROR: {e}")
         return set()
-    
+
 _CF_CACHE = None
 
 def _get_cf_standard_names() -> dict:
     global _CF_CACHE
-    
-    # Cache for 24 hours
+
     if _CF_CACHE is not None:
         return _CF_CACHE
 
-    cf_dict = {}
+    assets_dir = os.path.join(os.path.dirname(__file__), "..", "assets")
+    json_path = os.path.join(assets_dir, "cf_standard_names.json")
+    xml_path = os.path.join(assets_dir, "cf-standard-name-table.xml")
+
     try:
-        current_dir = os.path.dirname(__file__)
-        xml_path = os.path.join(current_dir, "..", "assets", "cf-standard-name-table.xml")
-        
-        # Parse the local XML file
+        if os.path.exists(json_path):
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _CF_CACHE = data
+                return _CF_CACHE
+
+        cf_dict = {}
         tree = ET.parse(xml_path)
         root = tree.getroot()
 
-        for entry in root.findall('entry'):
-            name = entry.get('id')
-            units = entry.findtext('canonical_units')
+        for entry in root.findall("entry"):
+            name = entry.get("id")
+            units = entry.findtext("canonical_units")
             if name and units:
                 cf_dict[name] = units
 
-        for alias in root.findall('alias'):
-            alias_name = alias.get('id')
-            target_name = alias.findtext('entry_id')
-            # If the target exists in our dict, copy its units to the alias
+        for alias in root.findall("alias"):
+            alias_name = alias.get("id")
+            target_name = alias.findtext("entry_id")
             if alias_name and target_name and target_name in cf_dict:
                 cf_dict[alias_name] = cf_dict[target_name]
-                
+
         _CF_CACHE = cf_dict
-        return cf_dict
+        return _CF_CACHE
     except Exception as e:
-        # Fails silently and falls back to whatever was cached
         print(f"CF LOCAL READ ERROR: {e}")
         _CF_CACHE = {}
         return _CF_CACHE
@@ -3294,6 +4066,82 @@ def _missing_ancillary_reference_problems(variables: list[dict]) -> list[Problem
 
     return problems
 
+def _qc_coverage_problems(variables: list[dict]) -> list[Problem]:
+    """
+    OceanSITES §2.5: warn if a data variable has neither <PARAM>:QC_indicator
+    nor a QC variable (unlinked <PARAM>_QC is already handled by
+    _missing_ancillary_reference_problems).
+    """
+    vars_by_cf = {
+        v["name"].strip().casefold(): v
+        for v in (variables or [])
+        if isinstance(v, dict) and isinstance(v.get("name"), str) and v["name"].strip()
+    }
+    if not vars_by_cf:
+        return []
+
+    # Skip bounds or ancillary/coordinate targets that defaulted to var_type == "data"
+    referenced_aux_cf: set[str] = set()
+    for v in vars_by_cf.values():
+        extra = v.get("extra_attrs") if isinstance(v.get("extra_attrs"), dict) else {}
+        for attr in ("bounds", "coordinates"):
+            raw = v.get(attr) or extra.get(attr) or ""
+            if isinstance(raw, bytes):
+                raw = raw.decode(errors="replace")
+            for tok in str(raw).replace(",", " ").split():
+                referenced_aux_cf.add(tok.casefold())
+        for tok in _get_ancillary_list(v):
+            referenced_aux_cf.add(tok.casefold())
+
+    problems: list[Problem] = []
+    for name_cf, var in vars_by_cf.items():
+        if var.get("var_type") != "data" or name_cf in referenced_aux_cf:
+            continue
+
+        name = var["name"].strip()
+
+        # 1. Covered by <PARAM>:QC_indicator
+        extra = var.get("extra_attrs") if isinstance(var.get("extra_attrs"), dict) else {}
+        has_qc_indicator = any(
+            _resolve_canonical_attr(k, VARIABLE) == "QC_indicator"
+            and (
+                k != "QC_indicator"
+                or _blank_to_none(
+                    val.decode(errors="replace") if isinstance(val, bytes) else val
+                ) is not None
+            )
+            for k, val in extra.items()
+        )
+        if has_qc_indicator:
+            continue
+
+        # 2. <PARAM>_QC exists in the file (_missing_ancillary_reference_problems handles linking)
+        if f"{name_cf}_qc" in vars_by_cf:
+            continue
+
+        # 3. Covered by another linked QC variable in ancillary_variables (e.g. shared QC)
+        if any(
+            (target := vars_by_cf.get(tok.casefold())) is not None
+            and (target.get("var_type") == "qc" or tok.upper().endswith("_QC"))
+            for tok in _get_ancillary_list(var)
+        ):
+            continue
+
+        problems.append(Problem(
+            scope=VARIABLE,
+            var_name=name,
+            field="ancillary_variables",
+            severity=WARNING,
+            message=(
+                f"'{name}' has neither '{name}:QC_indicator' nor a '{name}_QC' variable, "
+                f"so it should define '{name}:QC_indicator' or provide a '{name}_QC' variable "
+                "linked in ancillary_variables (OceanSITES §2.5)."
+            ),
+            invalid_value=None,
+        ))
+
+    return problems
+
 # --------------------------------------------------------------
 # Read helpers for the UI layer
 # --------------------------------------------------------------
@@ -3313,9 +4161,10 @@ def global_problems_by_field(problems: list) -> dict:
     for p in problems or []:
         if p["scope"] != GLOBAL or p.get("field_part") is not None:
             continue
-        out.setdefault(p["field"], p)
-        for other in p.get("also_fields") or ():
-            out.setdefault(other, p)
+        for target in (p["field"], *(p.get("also_fields") or ())):
+            existing = out.get(target)
+            if existing is None or (existing["severity"] != ERROR and p["severity"] == ERROR):
+                out[target] = p
     return out
 
 

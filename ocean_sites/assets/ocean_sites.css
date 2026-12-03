@@ -5,6 +5,9 @@
 
 /* For metadata validation */
 .nc-field-err:empty { display: none; }
+.nc-field-err:not(:empty) {
+    margin-bottom: 12px;
+}
 
 .nc-field-wrap.is-error .dash-input-container,
 .nc-field-wrap.is-error > input,

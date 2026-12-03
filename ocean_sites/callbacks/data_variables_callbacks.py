@@ -24,7 +24,7 @@ _VAR_TYPE_COLORS = {
     'coordinate': '#38d9a9',
     'qc': '#f7b44f',
     'dm': '#63a6ff',
-    'uncertainty': '#d58aff',
+    'uncertainty': '#f472b6',
     'instrument': '#cbd5e1'
 }
 _VAR_TYPE_LABLES = {
