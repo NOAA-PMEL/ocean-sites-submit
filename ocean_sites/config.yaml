@@ -49,6 +49,7 @@ contact:
 # ====================================================================================
 # Ocean sites
 allow_multiple_data_files_to_submit: False # should be True/False
+show_validation_counts: True # display error/warning summary column in Submissions table
 
 # # ====================================================================================
 # SUBMISSION ARCHIVES

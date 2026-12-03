@@ -29,10 +29,13 @@ from portal_core.constants import (
     postgres_engine,
 )
 from ocean_sites.models.ocean_sites import NetcdfGlobalAttributes
+from portal_core.models import Submission
 from portal_core.utils import (
     get_oads_metadata_id,
     get_data_files,
-    app_logger as log
+    get_submissions_with_file_lists,
+    update_submission_validation_counts,
+    app_logger as log,
 )
 
 
@@ -61,6 +64,26 @@ _WARNING_COUNT_STYLE = {
     'border': '1px solid rgba(247, 180, 79, .45)',
 }
 
+def _persist_and_refresh_validation_counts(
+    submission_id: str,
+    problems: list[dict],
+) -> list[dict]:
+    """Persist error/warning counts for a submission and return refreshed grid rows."""
+    error_count = sum(1 for p in problems if p.get("severity") == "error")
+    warning_count = sum(1 for p in problems if p.get("severity") == "warning")
+    update_submission_validation_counts(submission_id, error_count, warning_count)
+
+    with Session(postgres_engine) as session:
+        sub = session.get(Submission, submission_id)
+        if sub is None:
+            return no_update
+        dashboard_user_id = sub.dashboard_user_id
+
+    df = get_submissions_with_file_lists(dashboard_user_id, "")
+    if not df.empty:
+        df = df.sort_values(by="date_created", ascending=False)
+    return df.to_dict("records")
+
 def _active_global_extra_keys(
     extra_attr_key_ids, extra_attr_key_values, extra_attrs_store
 ) -> list[str]:
@@ -82,8 +105,9 @@ def register_callbacks(app):
         Output('parsed-data-store', 'data'),
         Output('edited-parsed-data-store', 'data'),
         Output('data-parse-status', 'children'),
-        Output('original-parsed-data-store', 'data'), # stores the original parsed data to compare to edited version
+        Output('original-parsed-data-store', 'data'),
         Output('metadata-load-signal-store', 'data'),
+        Output('submissions', 'rowData', allow_duplicate=True),
         Input('newly-uploaded-data-file', 'data'),
         State('current-submission', 'data'),
         prevent_initial_call=True
@@ -103,7 +127,7 @@ def register_callbacks(app):
         
         # If no file exists yet, or it's a structural reset, clear out status silently
         if df_data.empty:
-            return {}, {}, "", {}, {}
+            return {}, {}, "", {}, {}, no_update
             
         # Get the latest uploaded row (optimized for single-file portal constraint)
         latest_file = df_data.iloc[-1]
@@ -114,7 +138,7 @@ def register_callbacks(app):
             return no_update, no_update, html.Div(
                 f"'{filename}' isn't a netCDF file - metadata fields won't auto-populate.",
                 style={'color': '#f7b44f', 'fontSize': '12px', 'marginTop': '8px', 'fontWeight': 'bold'}
-            ), no_update, no_update
+            ), no_update, no_update, no_update
             
         # Resolve the absolute system path where the generic upload callback dropped the file
         file_path = os.path.join(UPLOAD_DIRECTORY, str(state_current_submission), filename)
@@ -143,7 +167,7 @@ def register_callbacks(app):
                 f"Couldn't read metadata from {filename}: {str(e)}. "
                 f"You can still fill in metadata manually.",
                 style={'color': '#f76f6f', 'fontSize': '12px', 'marginTop': '8px'}
-            ), no_update, no_update
+            ), no_update, no_update, no_update
         
         # Parsing succeeded- persis it. so DB failure is report distincly from parsing failure
         try:
@@ -162,18 +186,34 @@ def register_callbacks(app):
                 f"Nothing was saved -- please try re-uploading. "
                 f"Please review metadata in step 3.",
                 style={'color': '#f76f6f', 'fontSize': '12px', 'marginTop': '8px', 'fontWeight': 'bold'}
-            ), no_update, no_update
+            ), no_update, no_update, no_update
         
         metadata_dict['_submission_id'] = state_current_submission
         metadata_dict['_filename'] = filename
         load_signal = {**metadata_dict, '_original_dict': metadata_dict}
-        
-        return metadata_dict, metadata_dict, html.Div(
+
+        problems = validate_metadata(
+            metadata_dict,
+            metadata_dict,
+            filename=filename,
+        )
+        grid_rows = _persist_and_refresh_validation_counts(
+            state_current_submission, problems
+        )
+
+        return (
+            metadata_dict,
+            metadata_dict,
+            html.Div(
                 f"✅ Successfully parsed metadata from {filename} "
                 f"({len(metadata_dict.get('variables', []))} variables, {len(metadata_dict.get('dimensions', []))} dimensions) "
                 f"Please review metadata in step 3.",
                 style={'color': '#38d9a9', 'fontSize': '12px', 'marginTop': '8px', 'fontWeight': 'bold'},
-            ), metadata_dict, load_signal
+            ),
+            metadata_dict,
+            load_signal,
+            grid_rows,
+        )
 
     @app.callback(
         Output('modal-filename-badge', 'children'),
@@ -280,6 +320,7 @@ def register_callbacks(app):
         Output('wizard-overlay', 'style', allow_duplicate=True),
         Output('metadata-problems-store', 'data', allow_duplicate=True),
         Output('metadata-validation-mode', 'data', allow_duplicate=True),
+        Output('submissions', 'rowData', allow_duplicate=True),
         Input('btn-save-metadata', 'n_clicks'),
         State('current-submission', 'data'),
         State('nc-site-code', 'value'), # GLOBAL ATTRIBUTES START
@@ -407,7 +448,7 @@ def register_callbacks(app):
                 f"Failed to save metadata: {e}",
                 style={'color': '#f76f6f', 'fontSize': '12px'}
             ),
-            no_update, no_update, no_update, no_update, no_update
+            no_update, no_update, no_update, no_update, no_update, no_update
         )
 
         global_extra_keys = _active_global_extra_keys(
@@ -417,42 +458,62 @@ def register_callbacks(app):
             (edited_parsed_data or {}).get("_filename")
             or (original_parsed_data or {}).get("_filename")
         )
-        problems = validate_metadata(netcdf_metadata_dict
-            , original_parsed_data
-            , global_extra_keys=global_extra_keys
-            , filename=filename,
+        problems = validate_metadata(
+            netcdf_metadata_dict,
+            original_parsed_data,
+            global_extra_keys=global_extra_keys,
+            filename=filename,
         )
+        grid_rows = _persist_and_refresh_validation_counts(submission_id, problems)
         errors = [p for p in problems if p['severity'] == 'error']
 
         validation_mode = {'loud_for': submission_id}
 
         if errors:
-            return no_update, html.Div(
-                f"Saved as draft. {len(errors)} thing{'s' if len(errors) != 1 else ''} "
-                f"still need fixing before this can be submitted.",
-                style={
-                'backgroundColor': 'rgba(247,180,79,0.1)',
-                'border': '1px solid rgba(247,180,79,0.3)',
-                'borderRadius': '4px',
-                'color': '#f7b44f',
-                'padding': '10px 14px',
-                'fontSize': '13px',
-                'marginBottom': '10px'
-            },
-            ), no_update, no_update, no_update, problems, validation_mode
+            return (
+                no_update,
+                html.Div(
+                    f"Saved as draft. {len(errors)} thing{'s' if len(errors) != 1 else ''} "
+                    f"still need fixing before this can be submitted.",
+                    style={
+                        'backgroundColor': 'rgba(247,180,79,0.1)',
+                        'border': '1px solid rgba(247,180,79,0.3)',
+                        'borderRadius': '4px',
+                        'color': '#f7b44f',
+                        'padding': '10px 14px',
+                        'fontSize': '13px',
+                        'marginBottom': '10px',
+                    },
+                ),
+                no_update,
+                no_update,
+                no_update,
+                problems,
+                validation_mode,
+                grid_rows,
+            )
 
-        return html.Div(
-            '✅ Metadata successfully saved.',
-            style={
-                'backgroundColor': 'rgba(56, 217, 169, 0.1)',
-                'border': '1px solid rgba(56, 217, 169, 0.3)',
-                'borderRadius': '4px',
-                'color': '#38d9a9',
-                'padding': '10px 14px',
-                'fontSize': '13px',
-                'marginBottom': '10px'
-            },
-        ), [], {'display': 'none'}, _PANEL_CLOSED, _OVERLAY_HIDDEN, [], validation_mode
+        return (
+            html.Div(
+                '✅ Metadata successfully saved.',
+                style={
+                    'backgroundColor': 'rgba(56, 217, 169, 0.1)',
+                    'border': '1px solid rgba(56, 217, 169, 0.3)',
+                    'borderRadius': '4px',
+                    'color': '#38d9a9',
+                    'padding': '10px 14px',
+                    'fontSize': '13px',
+                    'marginBottom': '10px',
+                },
+            ),
+            [],
+            {'display': 'none'},
+            _PANEL_CLOSED,
+            _OVERLAY_HIDDEN,
+            [],
+            validation_mode,
+            grid_rows,
+        )
 
     @app.callback(
         Output('edited-parsed-data-store', 'data', allow_duplicate=True),
