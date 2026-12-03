@@ -384,6 +384,11 @@ _CANONICAL_ATTRS_BY_SCOPE = {
         "time_coverage_end",
         "platform_deployment_date",
         "platform_recovery_date",
+        # Cruise & Ship ICES / ExpoCode
+        "platform_deployment_ship_ICES_code",
+        "platform_recovery_ship_ICES_code",
+        "platform_deployment_cruise_ExpoCode",
+        "platform_recovery_cruise_ExpoCode",
     ),
     VARIABLE: (
         # QC & DM
@@ -400,6 +405,14 @@ _BOUND_PAIRS = (
     ("geospatial_vertical_min", "geospatial_vertical_max", "numeric", ERROR),
     ("time_coverage_start", "time_coverage_end", "datetime", ERROR),
     ("platform_deployment_date", "platform_recovery_date", "datetime", WARNING),
+)
+
+_ICES_CODE_RE = re.compile(r"^[A-Z0-9]{4}$")
+_EXPOCODE_RE = re.compile(r"^(?P<ices>[A-Z0-9]{4})(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})$")
+
+_CRUISE_SHIP_PAIRS = (
+    ("platform_deployment_ship_ICES_code", "platform_deployment_cruise_ExpoCode"),
+    ("platform_recovery_ship_ICES_code", "platform_recovery_cruise_ExpoCode"),
 )
 
 # Splits snake_case, SCREAMING_SNAKE, camelCase, PascalCase, and ACRONYMWords
@@ -842,13 +855,11 @@ def validate_metadata(current: dict, original: dict = None,
         globals_clean.get("extra_global_attrs"), GLOBAL
     ):
         add(p)
-    for p in _seavox_vocabulary_problems(
-        globals_clean, GLOBAL
-    ):
+    for p in _seavox_vocabulary_problems(globals_clean, GLOBAL):
         add(p)
-    for p in _global_vocabulary_problems(
-        globals_clean
-    ):
+    for p in _global_vocabulary_problems(globals_clean):
+        add(p)
+    for p in _ices_and_expocode_problems(globals_clean):
         add(p)
     for p in _duplicate_extra_key_problems(global_extra_keys, GLOBAL):
         add(p)
@@ -3147,6 +3158,209 @@ def _ancillary_variable_problems(variables: list[dict]) -> list[Problem]:
             ))
     return problems
 
+def _ices_and_expocode_problems(global_attrs: dict) -> list[Problem]:
+    """
+    OceanSITES §2.2:
+    - Validate platform_{deployment,recovery}_ship_ICES_code against SeaVoX C17.
+    - Validate platform_{deployment,recovery}_cruise_ExpoCode format (<4-char ICES><YYYYMMDD>)
+      and check its 4-char ICES prefix against C17 and *_ship_ICES_code when present.
+    """
+    if not isinstance(global_attrs, dict):
+        return []
+
+    extra = global_attrs.get("extra_global_attrs")
+    extra = extra if isinstance(extra, dict) else {}
+
+    def get_attr(canonical: str) -> tuple[str, str, bool]:
+        """Return (actual_key, stripped_value, is_extra)."""
+        if canonical in global_attrs and global_attrs.get(canonical) is not None:
+            raw = global_attrs[canonical]
+            val = (raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)).strip()
+            return canonical, val, False
+        for k, raw in extra.items():
+            if (_resolve_canonical_attr(k, GLOBAL) or k) == canonical and raw is not None:
+                val = (raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)).strip()
+                return k, val, True
+        return canonical, "", False
+
+    resolved = {
+        canon: get_attr(canon)
+        for pair in _CRUISE_SHIP_PAIRS
+        for canon in pair
+    }
+    if not any(val for _, val, _ in resolved.values()):
+        return []
+
+    valid_c17_ids, vocab_notice = _get_seavox_preferred_labels("C17")
+    link_text = "ICES Platform Codes (C17) vocabulary"
+    link_url = _seavox_collection_url("C17")
+
+    problems: list[Problem] = []
+
+    for ship_canon, expo_canon in _CRUISE_SHIP_PAIRS:
+        ship_field, ship_val, ship_is_extra = resolved[ship_canon]
+        expo_field, expo_val, expo_is_extra = resolved[expo_canon]
+        ship_code_norm: Optional[str] = None
+        expo_ices_norm: Optional[str] = None
+
+        # 1. *_ship_ICES_code
+        if ship_val:
+            ship_upper = ship_val.upper()
+            if not _ICES_CODE_RE.match(ship_upper):
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field=ship_field,
+                    severity=WARNING,
+                    message=(
+                        f"{ship_field} '{ship_val}' is not a 4-character ICES ship code, "
+                        f"so it should be a 4-character alphanumeric code from the {link_text} "
+                        "(e.g. '33RO'; OceanSITES §2.2)."
+                    ),
+                    invalid_value=ship_val,
+                    link_text=link_text,
+                    link_url=link_url,
+                    field_part="value" if ship_is_extra else None,
+                ))
+            else:
+                ship_code_norm = ship_upper
+                if ship_val != ship_upper:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=ship_field,
+                        severity=WARNING,
+                        message=(
+                            f"{ship_field} '{ship_val}' is not uppercase, so it should be "
+                            f"'{ship_upper}' (OceanSITES §2.2)."
+                        ),
+                        invalid_value=ship_val,
+                        valid_options=[ship_upper],
+                        field_part="value" if ship_is_extra else None,
+                    ))
+                if valid_c17_ids is None:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=ship_field,
+                        severity=WARNING,
+                        message=f"Could not check {ship_field} against the {link_text}. {vocab_notice or ''}".strip(),
+                        invalid_value=ship_val,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if ship_is_extra else None,
+                    ))
+                elif ship_upper not in valid_c17_ids:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=ship_field,
+                        severity=WARNING,
+                        message=(
+                            f"ICES ship code '{ship_upper}' in {ship_field} was not found in the active "
+                            f"{link_text}, so verify it against C17 (OceanSITES §2.2)."
+                        ),
+                        invalid_value=ship_upper,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if ship_is_extra else None,
+                    ))
+
+        # 2. *_cruise_ExpoCode
+        if expo_val:
+            expo_upper = expo_val.upper()
+            m = _EXPOCODE_RE.match(expo_upper)
+            if not m:
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field=expo_field,
+                    severity=WARNING,
+                    message=(
+                        f"{expo_field} '{expo_val}' does not match '<4-char ICES code><YYYYMMDD>', "
+                        "so it should combine the 4-character ICES ship code and cruise start date "
+                        "(e.g. '33RO20200615'; OceanSITES §2.2)."
+                    ),
+                    invalid_value=expo_val,
+                    link_text=link_text,
+                    link_url=link_url,
+                    field_part="value" if expo_is_extra else None,
+                ))
+            else:
+                ices_part = m.group("ices")
+                y, mo, d = int(m.group("year")), int(m.group("month")), int(m.group("day"))
+                expo_ices_norm = ices_part
+
+                try:
+                    datetime(y, mo, d)
+                except ValueError:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=(
+                            f"Date '{m.group('year')}{m.group('month')}{m.group('day')}' in {expo_field} "
+                            f"'{expo_val}' is not a valid calendar date, so it should use a valid YYYYMMDD "
+                            "cruise start date (OceanSITES §2.2)."
+                        ),
+                        invalid_value=expo_val,
+                        field_part="value" if expo_is_extra else None,
+                    ))
+
+                if expo_val != expo_upper:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=(
+                            f"{expo_field} '{expo_val}' is not uppercase, so it should be "
+                            f"'{expo_upper}' (OceanSITES §2.2)."
+                        ),
+                        invalid_value=expo_val,
+                        valid_options=[expo_upper],
+                        field_part="value" if expo_is_extra else None,
+                    ))
+
+                if valid_c17_ids is None:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=f"Could not check {expo_field} against the {link_text}. {vocab_notice or ''}".strip(),
+                        invalid_value=expo_val,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if expo_is_extra else None,
+                    ))
+                elif ices_part not in valid_c17_ids:
+                    problems.append(Problem(
+                        scope=GLOBAL,
+                        field=expo_field,
+                        severity=WARNING,
+                        message=(
+                            f"ICES prefix '{ices_part}' in {expo_field} '{expo_val}' was not found in "
+                            f"the active {link_text}, so verify the 4-character ship code (OceanSITES §2.2)."
+                        ),
+                        invalid_value=ices_part,
+                        link_text=link_text,
+                        link_url=link_url,
+                        field_part="value" if expo_is_extra else None,
+                    ))
+
+        # 3. Cross-check ExpoCode prefix against *_ship_ICES_code
+        if ship_code_norm and expo_ices_norm and ship_code_norm != expo_ices_norm:
+            same_container = ship_is_extra == expo_is_extra
+            problems.append(Problem(
+                scope=GLOBAL,
+                field=expo_field,
+                severity=WARNING,
+                message=(
+                    f"{expo_field} '{expo_val}' starts with ICES code '{expo_ices_norm}', while "
+                    f"{ship_field} is '{ship_val}', so both should reference the same 4-character "
+                    "ICES ship code (OceanSITES §2.2)."
+                ),
+                invalid_value=expo_val,
+                also_fields=(ship_field,) if same_container else (),
+                field_part="value" if expo_is_extra else None,
+            ))
+
+    return problems
+
 def _cell_methods_problems(variables: list[dict]) -> list[Problem]:
     """
     CF §7.3 / Appendix E & OceanSITES §2.4:
@@ -3336,7 +3550,7 @@ def _get_seavox_preferred_labels(collection_id: str) -> tuple[frozenset[str] | N
             data = json.load(f)
 
         # Slimmed L22 format is {L22_ID: prefLabel}; return the IDs directly for L22
-        if collection_id == "L22" and isinstance(data, dict) and "@graph" not in data:
+        if collection_id in {"L22", "C17"} and isinstance(data, dict) and "@graph" not in data:
             ids = {_normalize_l22_id(k) for k in data if isinstance(k, str) and k.strip()}
             if not ids:
                 return None, f"Local SeaVoX {collection_id} file contains no valid IDs."
@@ -3500,42 +3714,46 @@ def _get_thredds_site_codes() -> set[str]:
     except Exception as e:
         print(f"THREDDS LOCAL READ ERROR: {e}")
         return set()
-    
+
 _CF_CACHE = None
 
 def _get_cf_standard_names() -> dict:
     global _CF_CACHE
-    
-    # Cache for 24 hours
+
     if _CF_CACHE is not None:
         return _CF_CACHE
 
-    cf_dict = {}
+    assets_dir = os.path.join(os.path.dirname(__file__), "..", "assets")
+    json_path = os.path.join(assets_dir, "cf_standard_names.json")
+    xml_path = os.path.join(assets_dir, "cf-standard-name-table.xml")
+
     try:
-        current_dir = os.path.dirname(__file__)
-        xml_path = os.path.join(current_dir, "..", "assets", "cf-standard-name-table.xml")
-        
-        # Parse the local XML file
+        if os.path.exists(json_path):
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _CF_CACHE = data
+                return _CF_CACHE
+
+        cf_dict = {}
         tree = ET.parse(xml_path)
         root = tree.getroot()
 
-        for entry in root.findall('entry'):
-            name = entry.get('id')
-            units = entry.findtext('canonical_units')
+        for entry in root.findall("entry"):
+            name = entry.get("id")
+            units = entry.findtext("canonical_units")
             if name and units:
                 cf_dict[name] = units
 
-        for alias in root.findall('alias'):
-            alias_name = alias.get('id')
-            target_name = alias.findtext('entry_id')
-            # If the target exists in our dict, copy its units to the alias
+        for alias in root.findall("alias"):
+            alias_name = alias.get("id")
+            target_name = alias.findtext("entry_id")
             if alias_name and target_name and target_name in cf_dict:
                 cf_dict[alias_name] = cf_dict[target_name]
-                
+
         _CF_CACHE = cf_dict
-        return cf_dict
+        return _CF_CACHE
     except Exception as e:
-        # Fails silently and falls back to whatever was cached
         print(f"CF LOCAL READ ERROR: {e}")
         _CF_CACHE = {}
         return _CF_CACHE
