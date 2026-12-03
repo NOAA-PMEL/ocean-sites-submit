@@ -41,7 +41,10 @@ from urllib.parse import quote
 from difflib import get_close_matches
 from collections import Counter
 import xml.etree.ElementTree as ET
-from cf_units import Unit
+try:
+    from cf_units import Unit
+except ImportError:
+    Unit = None
 from pydantic import ValidationError
 from ocean_sites.models import (
     NetcdfGlobalAttributes,

@@ -4,3 +4,4 @@ portal-core @ git+https://github.com/NOAA-PMEL/portal-core.git@main
 
 xarray
 netCDF4
+cf-units
