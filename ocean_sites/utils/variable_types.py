@@ -1,6 +1,15 @@
 from typing import Optional
 import numpy as np
 
+VAR_TYPE_COLORS: dict[str, str] = {
+    "data": "#b968e0",        # Purple (Data)
+    "coordinate": "#38d9a9",  # Teal (Coord)
+    "qc": "#f7b44f",          # Amber (QC)
+    "dm": "#63a6ff",          # Blue (DM)
+    "uncertainty": "#f472b6", # Pink (Uncertainty)
+    "instrument": "#cbd5e1",  # Slate (Instrument)
+}
+
 def _split_attr_refs(raw_val) -> list[str]:
     if raw_val is None:
         return []
@@ -74,3 +83,39 @@ def infer_special_variable_type(name: str) -> Optional[str]:
     if "QC" in normalized_name:
         return "qc"
     return None
+
+def get_dataset_var_colors(filepath: str) -> dict[str, str]:
+    """Return {var_name: hex_color} matching OceanSITES VarType badge colors."""
+    if not filepath or not filepath.endswith(".nc"):
+        return {}
+    try:
+        import xarray as xr
+
+        with xr.open_dataset(filepath) as ds:
+            var_records = []
+            var_types: dict[str, str] = {}
+
+            for name in ds.coords:
+                var_types[str(name)] = "coordinate"
+
+            for name, da in ds.data_vars.items():
+                name_str = str(name)
+                vtype = infer_special_variable_type(name_str) or "data"
+                var_types[name_str] = vtype
+                var_records.append({
+                    "name": name_str,
+                    "var_type": vtype,
+                    "attributes": dict(da.attrs),
+                })
+
+            for inst_name in collect_instrument_variable_names(var_records):
+                if var_types.get(inst_name) == "data":
+                    var_types[inst_name] = "instrument"
+
+            return {
+                name: VAR_TYPE_COLORS[vtype]
+                for name, vtype in var_types.items()
+                if vtype in VAR_TYPE_COLORS
+            }
+    except Exception:
+        return {}
