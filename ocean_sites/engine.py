@@ -1,5 +1,6 @@
 from portal_core.engine import PortalEngine
 from ocean_sites.layouts import changes_bar, modal_header
+from ocean_sites.utils.variable_types import get_dataset_var_colors
 from dash import dcc
 
 class Engine(PortalEngine):
@@ -20,6 +21,9 @@ class Engine(PortalEngine):
 
     def sidebar_tab_extras(self, tab):
         return [changes_bar.create_tab_count_badge(tab)]
+
+    def preview_var_colors(self, filepath: str) -> dict[str, str]:
+        return get_dataset_var_colors(filepath)
 
     def app_stores(self):
         return [
