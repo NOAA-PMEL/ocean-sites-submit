@@ -37,6 +37,12 @@ from portal_core.utils import (
     update_submission_validation_counts,
     app_logger as log,
 )
+from portal_core.utils.auth_utils import (
+    AuthenticationError,
+    SubmissionAccessError,
+    get_or_create_current_user,
+    require_submission_access,
+)
 
 
 
@@ -63,6 +69,14 @@ _WARNING_COUNT_STYLE = {
     'backgroundColor': 'rgba(247, 180, 79, .1)',
     'border': '1px solid rgba(247, 180, 79, .45)',
 }
+
+def _check_submission_ownership(submission_id: str, *, require_editable: bool = False) -> None:
+    """Resolve current user from session and verify submission ownership (no status locks)."""
+    with Session(postgres_engine) as session:
+        user = get_or_create_current_user(session)
+        require_submission_access(
+            session, submission_id, user, require_editable=require_editable
+        )
 
 def _persist_and_refresh_validation_counts(
     submission_id: str,
@@ -171,6 +185,21 @@ def register_callbacks(app):
         
         # Parsing succeeded- persis it. so DB failure is report distincly from parsing failure
         try:
+            try:
+                _check_submission_ownership(state_current_submission, require_editable=False)
+            except (AuthenticationError, SubmissionAccessError, LookupError) as e:
+                return (
+                    no_update,
+                    no_update,
+                    html.Div(
+                        str(e),
+                        style={"color": "#f76f6f", "fontSize": "12px", "marginTop": "8px", "fontWeight": "bold"},
+                    ),
+                    no_update,
+                    no_update,
+                    no_update,
+                )
+
             with Session(postgres_engine) as session:
                 # Save the normalized metadata as the original snapshot.
                 issues = save_all_ocean_sites_metadata(
@@ -280,7 +309,12 @@ def register_callbacks(app):
             and open_metadata_store is not None
         ):
             raise PreventUpdate
-        
+            
+        try:
+            _check_submission_ownership(state_current_submission, require_editable=False)
+        except (AuthenticationError, SubmissionAccessError, LookupError):
+            raise PreventUpdate
+
         with Session(postgres_engine) as session:
             metadata_dict = load_ocean_sites_metadata(
                 session=session,
@@ -434,6 +468,22 @@ def register_callbacks(app):
         }
 
         try:
+            try:
+                _check_submission_ownership(submission_id, require_editable=False)
+            except (AuthenticationError, SubmissionAccessError, LookupError) as e:
+                return (
+                    no_update,
+                    html.Div(
+                        str(e),
+                        style={"color": "#f76f6f", "fontSize": "12px"},
+                    ),
+                    no_update,
+                    no_update,
+                    no_update,
+                    no_update,
+                    no_update,
+                    no_update,
+                )
             with Session(postgres_engine) as session:
                 issues = save_all_ocean_sites_metadata(
                     session=session,
@@ -444,12 +494,14 @@ def register_callbacks(app):
 
         except Exception as e:
             log.exception("Failed to save ocean sites metadata")
-            return no_update, (html.Div(
-                f"Failed to save metadata: {e}",
-                style={'color': '#f76f6f', 'fontSize': '12px'}
-            ),
-            no_update, no_update, no_update, no_update, no_update, no_update
-        )
+            return (
+                no_update,
+                html.Div(
+                    f"Failed to save metadata: {e}",
+                    style={'color': '#f76f6f', 'fontSize': '12px'},
+                ),
+                no_update, no_update, no_update, no_update, no_update, no_update,
+            )
 
         global_extra_keys = _active_global_extra_keys(
             extra_attr_key_ids, extra_attr_key_values, extra_attrs_store
