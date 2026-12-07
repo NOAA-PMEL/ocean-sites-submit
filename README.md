@@ -160,7 +160,7 @@ base's `oads_metadata` table rather than being duplicated here.
 | `metadata_diff.py` | `build_metadata_diff()` and `summarize_diff_counts()` power the changes bar and per-tab badges |
 | `utils.py` | Load and save the whole metadata set: `load_ocean_sites_metadata`, `save_all_ocean_sites_metadata`, `load_original_ocean_sites_metadata` |
 
-`netcdf_creator.py` defines a `NetcdfCreator` class that nothing currently
+`netcdf_patcher.py` defines a `NetcdfMetadataPatcher` class that nothing currently
 imports -- it is scaffolding for writing a corrected file back out, not yet
 wired into the app.
 
