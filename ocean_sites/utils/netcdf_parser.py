@@ -45,7 +45,7 @@ class OceanSitesNetcdfParser:
     DIMENSIONS = "dimensions"
     STANDARD_NAME = "standard_name"
     UNITS = "units"
-    FILL_VALUE = "fill_value" # required for data variables
+    FILL_VALUE = "_FillValue" # required for data variables
     COORDINATES = "coordinates" # required for data variables
     AXIS = "axis" # required for coordinate variables
     FLAG_VALUES = "flag_values" # required for qc variables 

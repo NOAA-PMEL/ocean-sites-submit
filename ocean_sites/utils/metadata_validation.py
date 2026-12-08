@@ -344,7 +344,7 @@ _CELL_METHOD_ENTRY_RE = re.compile(
 
 # Same list save_all_ocean_sites_metadata() casts before insertion. Kept in sync so the validator sees the same types the DB will.
 VARIABLE_STRING_FIELDS = (
-    "fill_value", "flag_values", "flag_meanings", "axis", "standard_name", "units"
+    "_FillValue", "flag_values", "flag_meanings", "axis", "standard_name", "units"
 )
 
 def _labels_for(model) -> dict:
@@ -365,10 +365,13 @@ _TOP_LEVEL_GLOBAL_ATTRS = (
 )
 
 _NON_ATTR_VAR_FIELDS = {
-    "name", "var_type", "dtype", "dimensions", "extra_attrs", "observed_values", "fill_value",
+    "name", "var_type", "dtype", "dimensions", "extra_attrs", "observed_values", "_FillValue",
 }
 _TOP_LEVEL_VARIABLE_ATTRS_BY_TYPE = {
-    vt: set(schema.model_fields) - _NON_ATTR_VAR_FIELDS
+    vt: {
+        (field_info.alias or name)
+        for name, field_info in schema.model_fields.items()
+    } - _NON_ATTR_VAR_FIELDS
     for vt, schema in _SCHEMA_BY_VAR_TYPE.items()
 }
 
@@ -955,7 +958,7 @@ def _validate_variable(var: dict) -> list:
         #check to make sure coordinates DO NOT have fill values
         extra_attrs = cleaned_var.get("extra_attrs") or {}
         fill_keys = [k for k in extra_attrs if _FILL_ATTR_RE.match(k)]
-        if not fill_keys and _blank_to_none(cleaned_var.get("fill_value")) is not None:
+        if not fill_keys and _blank_to_none(cleaned_var.get("_FillValue")) is not None:
             fill_keys = ["_FillValue"]
 
         problems.extend(
@@ -2159,7 +2162,7 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
         raw_obs = dm_var.get("observed_values")
         obs = raw_obs if isinstance(raw_obs, (list, tuple, set)) else ([raw_obs] if raw_obs is not None else [])
         decoded = [x.decode(errors="replace").replace("\x00", "") if isinstance(x, bytes) else x for x in obs]
-        fill = _parse_flag_values(dm_var.get("fill_value") or (dm_var.get("extra_attrs") or {}).get("_FillValue"))
+        fill = _parse_flag_values(dm_var.get("_FillValue") or (dm_var.get("extra_attrs") or {}).get("_FillValue"))
         samples = _parse_flag_values(decoded) - fill
         if not samples:
             unobserved_dm = True
@@ -2272,7 +2275,7 @@ def _extract_var_fill_raw(var: dict) -> tuple[Any, str]:
     if not isinstance(var, dict):
         return None, "_FillValue"
 
-    top_fill = _blank_to_none(var.get("fill_value"))
+    top_fill = _blank_to_none(var.get("_FillValue"))
     if top_fill is not None:
         return top_fill, "_FillValue"
 
@@ -2912,8 +2915,8 @@ def _numeric_attr_problems(var: dict) -> list[Problem]:
     # 1. Collect all numeric attributes to check (top-level + extra_attrs)
     attrs_to_check: dict[str, object] = {}
 
-    if var.get("fill_value") is not None:
-        attrs_to_check["fill_value"] = var["fill_value"]
+    if var.get("_FillValue") is not None:
+        attrs_to_check["_FillValue"] = var["_FillValue"]
     for k in ("valid_min", "valid_max"):
         if var.get(k) is not None:
             attrs_to_check[k] = var[k]

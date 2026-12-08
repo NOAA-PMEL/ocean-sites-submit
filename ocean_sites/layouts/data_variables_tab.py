@@ -370,7 +370,7 @@ def _attr_inputs_for_type(uid: str, var_type: str, attributes: dict):
             _field('Standard name', _inp({'type': 'nc-var-standard-name', 'index': uid}, 'CF  standard name', 'standard_name'), field_key='standard_name'),
             _field('Long name', _inp({'type': 'nc-var-long-name', 'index': uid}, 'Descriptive name', 'long_name'), field_key='long_name'),
             _field('Units', _inp({'type': 'nc-var-units', 'index': uid}, 'e.g. meters', 'units'), field_key='units'),
-            _field('Fill value', _inp({'type': 'nc-var-fill-value', 'index': uid}, 'e.g. NaNf', 'fill_value', monospace=True), field_key='fill_value'),
+            _field('Fill value', _inp({'type': 'nc-var-fill-value', 'index': uid}, 'e.g. NaNf', '_FillValue', monospace=True), field_key='_FillValue'),
             _field('Coordinates', _inp({'type': 'nc-var-coordinates', 'index': uid}, 'e.g. TIME LATITUDE LONGITUDE', 'coordinates', monospace=True), span=2, field_key='coordinates'),
         ]
     elif var_type == 'coordinate':
@@ -396,7 +396,7 @@ def _attr_inputs_for_type(uid: str, var_type: str, attributes: dict):
         return [
             _field('Long name', _inp({'type': 'nc-var-long-name', 'index': uid}, 'Descriptive name', 'long_name'), field_key='long_name'),
             _field('Units', _inp({'type': 'nc-var-units', 'index': uid}, 'Must match the paired data variable', 'units'), field_key='units'),
-            _field('Fill value', _inp({'type': 'nc-var-fill-value', 'index': uid}, 'NetCDF Float fill value', 'fill_value', monospace=True), field_key='fill_value'),
+            _field('Fill value', _inp({'type': 'nc-var-fill-value', 'index': uid}, 'NetCDF Float fill value', '_FillValue', monospace=True), field_key='_FillValue'),
         ]
     elif var_type == 'instrument':
         return [

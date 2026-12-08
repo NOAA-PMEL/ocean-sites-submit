@@ -23,7 +23,7 @@ VARIABLES = "variables"
 
 # columns that are typed as string in the sQLAclhemy model by may arrive as numeric/native
 # types once numpy scalars are unwrapped (e.g. fill_value)
-VARIABLE_STRING_FIELDS = ("fill_value", "flag_values", "flag_meanings", "axis", "standard_name", "long_name", "units")
+VARIABLE_STRING_FIELDS = ("_FillValue", "flag_values", "flag_meanings", "axis", "standard_name", "long_name", "units")
 
 GLOBAL_ATTR_EXCLUDE = {"id", "oads_metadata_id", "og_netcdf_metadata", "extra_global_attrs"}
 GLOBAL_ATTR_FIELDS = tuple(
@@ -428,7 +428,7 @@ def build_variables_list(
                 "standard_name": live_or_stored(standard_name_map, 'standard_name'),
                 "long_name": live_or_stored(long_name_map, 'long_name'),
                 "units": live_or_stored(units_map, 'units'),
-                "fill_value": live_or_stored(fill_values_map, 'fill_value'),
+                "_FillValue": live_or_stored(fill_values_map, '_FillValue'),
                 "coordinates": live_or_stored(coordinate_map, 'coordinates'),
             })
         elif var_type == "coordinate":
@@ -441,7 +441,7 @@ def build_variables_list(
         elif var_type == "qc":
             variable_dict.update({
                 "long_name": live_or_stored(long_name_map, 'long_name'),
-                "fill_value": live_or_stored(fill_values_map, "fill_value"),
+                "_FillValue": live_or_stored(fill_values_map, "_FillValue"),
                 "flag_values": live_or_stored(flag_values_map, 'flag_values'),
                 "flag_meanings": live_or_stored(flag_meanings_map, 'flag_meanings'),
             })
@@ -455,7 +455,7 @@ def build_variables_list(
             variable_dict.update({
                 "long_name": live_or_stored(long_name_map, 'long_name'),
                 "units": live_or_stored(units_map, 'units'),
-                "fill_value": live_or_stored(fill_values_map, 'fill_value'),
+                "_FillValue": live_or_stored(fill_values_map, '_FillValue'),
             })
         elif var_type == "instrument":
             variable_dict.update({
