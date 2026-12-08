@@ -374,8 +374,8 @@ class NetcdfVariable(Base):
     )
 
     # ---- Data variable attributes
-    fill_value: Mapped[Optional[str]] = mapped_column(
-        String, nullable=True, info={"label": "Fill Value"}
+    _FillValue: Mapped[Optional[str]] = mapped_column(
+        "_FillValue", String, nullable=True, info={"label": "Fill Value"}
     )
     coordinates: Mapped[Optional[str]] = mapped_column(
         String, nullable=True, info={"label": "Coordinates"} # CF space-separate
@@ -445,14 +445,14 @@ class NetcdfDataVariableSchema(NetcdfVariableBaseSchema):
     standard_name: Optional[str] = None
     long_name: Optional[str] = None
     units: str
-    fill_value: str
+    fill_value: str = Field(alias="_FillValue")
     coordinates: Optional[str] = None
 
 class NetcdfQCVariableSchema(NetcdfVariableBaseSchema):
     """Strict schema for QC variables"""
     var_type: VarType = VarType.QC
     units: Optional[str] = None
-    fill_value: Optional[str] = None
+    fill_value: Optional[str] = Field(default=None, alias="_FillValue")
     flag_values: str
     flag_meanings: str
 
@@ -466,7 +466,7 @@ class NetcdfUncertaintyVariableSchema(NetcdfVariableBaseSchema):
     """Strict schema for uncertainty variables"""
     var_type: VarType = VarType.UNCERTAINTY
     units: str
-    fill_value: float
+    fill_value: float = Field(alias="_FillValue")
 
 class NetcdfInstrumentVariableSchema(NetcdfVariableBaseSchema):
     """Relaxed schema for OceanSITES §5.3 umbrella and ancillary instrument variables."""

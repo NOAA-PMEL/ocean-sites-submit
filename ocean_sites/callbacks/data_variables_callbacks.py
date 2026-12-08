@@ -609,7 +609,7 @@ def register_callbacks(app):
             classes.append(f"nc-field-wrap is-{probs[0]['severity']}" if probs else 'nc-field-wrap')
 
         visible_fields = {
-            'standard_name', 'long_name', 'units', 'fill_value', 'coordinates', 'axis',
+            'standard_name', 'long_name', 'units', '_FillValue', 'coordinates', 'axis',
             'flag_values', 'flag_meanings',
         }
         record_errors = []

@@ -1,10 +1,21 @@
 import xarray as xr
 import re
+from typing import Any
 import numpy as np
 import netCDF4 as nc
 from portal_core.utils import app_logger as log
 from ocean_sites.utils.variable_types import infer_special_variable_type, collect_instrument_variable_names
 
+_FILL_VALUE_ALIAS_RE = re.compile(r"^_*fill_?value_*$", re.IGNORECASE)
+def _pop_fill_value_alias(attribute_dict: dict) -> Any:
+    """Pop canonical '_FillValue' or any underscore/casing variant (e.g. '_FillValue_')."""
+    if "_FillValue" in attribute_dict:
+        return attribute_dict.pop("_FillValue")
+    for key in list(attribute_dict.keys()):
+        if isinstance(key, str) and _FILL_VALUE_ALIAS_RE.match(key.strip()):
+            return attribute_dict.pop(key)
+    return None
+    
 class OceanSitesNetcdfParser:
 
     # SQL Alchemy NetcdfGlobalAttributes fields
@@ -45,13 +56,12 @@ class OceanSitesNetcdfParser:
     DIMENSIONS = "dimensions"
     STANDARD_NAME = "standard_name"
     UNITS = "units"
-    FILL_VALUE = "fill_value" # required for data variables
+    FILL_VALUE = "_FillValue" # required for data variables
     COORDINATES = "coordinates" # required for data variables
     AXIS = "axis" # required for coordinate variables
     FLAG_VALUES = "flag_values" # required for qc variables 
     FLAG_MEANINGS = "flag_meanings" # required for qc variables
     EXTRA_ATTRS = "extra_attrs"
-
     
     def __init__(self, netcdf_path: str):
 
@@ -97,7 +107,7 @@ class OceanSitesNetcdfParser:
             "dimensions": self.read_dimensions(),
             "variables": self.read_variables()
         }
-    
+
     def read_netcdf(self):
 
         try:
@@ -263,9 +273,9 @@ class OceanSitesNetcdfParser:
             if "units" in attribute_dict.keys():
                 required_dict[self.UNITS] = attribute_dict.get("units")
                 attribute_dict.pop("units")
-            if "_FillValue" in attribute_dict.keys():
-                required_dict[self.FILL_VALUE] = attribute_dict.get("_FillValue")
-                attribute_dict.pop("_FillValue")
+            fill_val = _pop_fill_value_alias(attribute_dict)
+            if fill_val is not None:
+                required_dict[self.FILL_VALUE] = fill_val
             if "coordinates" in attribute_dict.keys():
                 required_dict[self.COORDINATES] = attribute_dict.get("coordinates")
                 attribute_dict.pop("coordinates")
@@ -283,9 +293,9 @@ class OceanSitesNetcdfParser:
             if "units" in attribute_dict.keys():
                 required_dict[self.UNITS] = attribute_dict.get("units")
                 attribute_dict.pop("units")
-            if "_FillValue" in attribute_dict.keys():
-                required_dict[self.FILL_VALUE] = attribute_dict.get("_FillValue")
-                attribute_dict.pop("_FillValue")
+            fill_val = _pop_fill_value_alias(attribute_dict)
+            if fill_val is not None:
+                required_dict[self.FILL_VALUE] = fill_val
             if "flag_values" in attribute_dict.keys():
                 required_dict[self.FLAG_VALUES] = self._format_flag_values(
                     attribute_dict.get("flag_values")
@@ -304,8 +314,9 @@ class OceanSitesNetcdfParser:
         elif var_type == "uncertainty":
             if "units" in attribute_dict:
                 required_dict[self.UNITS] = attribute_dict.pop("units")
-            if "_FillValue" in attribute_dict:
-                required_dict[self.FILL_VALUE] = attribute_dict.pop("_FillValue")
+            fill_val = _pop_fill_value_alias(attribute_dict)
+            if fill_val is not None:
+                required_dict[self.FILL_VALUE] = fill_val
         elif var_type == "instrument":
             pass
 
@@ -325,7 +336,7 @@ class OceanSitesNetcdfParser:
             for item in values
         )
 
-    _FILL_ATTR_RE = re.compile(r"^_?fill_?value$|^missing_?value$", re.IGNORECASE)
+    _FILL_ATTR_RE = re.compile(r"^_*fill_?value_*$|^_*missing_?value_*$", re.IGNORECASE)
     _SEAVOX_L22_VAR_RE = re.compile(r"(?:^|_)seavox_l22_code$", re.IGNORECASE)
 
     @classmethod
