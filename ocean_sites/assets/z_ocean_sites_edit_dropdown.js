@@ -3,12 +3,30 @@
         const [open, setOpen] = React.useState(false);
         const [dropUp, setDropUp] = React.useState(false);
         const [hoveredIdx, setHoveredIdx] = React.useState(null);
+        const [, forceUpdate] = React.useReducer(function (x) {
+            return x + 1;
+        }, 0);
         const wrapperRef = React.useRef(null);
 
-        const generatedFiles =
-            props.data && Array.isArray(props.data.generated)
-                ? props.data.generated
-                : [];
+        React.useEffect(function () {
+            const node = props.node;
+            if (!node || typeof node.addEventListener !== 'function') return;
+            function onDataChanged() {
+                forceUpdate();
+            }
+            node.addEventListener('dataChanged', onDataChanged);
+            return function () {
+                if (typeof node.removeEventListener === 'function') {
+                    node.removeEventListener('dataChanged', onDataChanged);
+                }
+            };
+        }, [props.node]);
+
+        const rowData =
+            (props.node && props.node.data) || props.data || {};
+        const generatedFiles = Array.isArray(rowData.generated)
+            ? rowData.generated
+            : [];
         const hasGenerated = generatedFiles.length > 0;
 
         React.useEffect(function () {
