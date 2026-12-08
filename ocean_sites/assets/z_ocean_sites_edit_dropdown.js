@@ -130,12 +130,13 @@
                             bottom: dropUp ? 'calc(100% + 5px)' : 'auto',
                             right: 0,
                             background: '#1e1e1e',
-                            border: '1px solid #3a3a3a',
+                            border: '1px solid #00b4d8',
                             borderRadius: '6px',
-                            boxShadow: '0 8px 24px rgba(0,0,0,0.55)',
-                            minWidth: '205px',
+                            boxShadow: '0 4px 16px rgba(0, 180, 216, 0.25)',
+                            minWidth: '215px',
                             padding: '4px 0',
                             zIndex: 1001,
+                            fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
                         },
                     },
                     menuItems.map(function (item, idx) {
@@ -156,13 +157,15 @@
                                 style: {
                                     display: 'flex',
                                     alignItems: 'center',
-                                    gap: '8px',
-                                    padding: '7px 12px',
-                                    fontSize: '12px',
-                                    color: '#e0e0e0',
+                                    gap: '10px',
+                                    padding: '8px 14px',
+                                    fontSize: '12.5px',
+                                    fontWeight: '600',
+                                    fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+                                    color: '#e6e6e6',
                                     cursor: 'pointer',
                                     backgroundColor: isHovered
-                                        ? 'rgba(255,255,255,0.08)'
+                                        ? 'rgba(0, 180, 216, 0.14)'
                                         : 'transparent',
                                     whiteSpace: 'nowrap',
                                 },
@@ -174,7 +177,7 @@
                     React.createElement('div', {
                         style: {
                             height: '1px',
-                            backgroundColor: '#333',
+                            backgroundColor: 'rgba(0, 180, 216, 0.25)',
                             margin: '4px 0',
                         },
                     }),
@@ -194,19 +197,20 @@
                             style: {
                                 display: 'flex',
                                 alignItems: 'center',
-                                gap: '8px',
-                                padding: '7px 12px',
-                                fontSize: '12px',
+                                gap: '10px',
+                                padding: '8px 14px',
+                                fontSize: '12.5px',
+                                fontWeight: '600',
+                                fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
                                 color: hasGenerated ? '#38d9a9' : '#666',
                                 cursor: hasGenerated ? 'pointer' : 'not-allowed',
                                 backgroundColor:
                                     hasGenerated && hoveredIdx === 'download-nc'
-                                        ? 'rgba(56,217,169,0.10)'
+                                        ? 'rgba(56, 217, 169, 0.12)'
                                         : 'transparent',
                                 whiteSpace: 'nowrap',
                             },
                         },
-                        React.createElement('span', null, '⬇'),
                         React.createElement(
                             'span',
                             null,

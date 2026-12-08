@@ -2350,13 +2350,40 @@ def _fill_value_data_mismatch_problems(
 
         orig_var = orig_by_name[name]
         orig_fill, _ = _extract_var_fill_raw(orig_var)
-        if orig_fill is None:
-            # Original file had no _FillValue: user is allowed to assign one.
-            continue
-
         curr_fill, field_name = _extract_var_fill_raw(var)
         var_type = (var.get("var_type") or "").strip().lower()
         raw_dtype = var.get("dtype") or orig_var.get("dtype")
+
+        if orig_fill is None:
+            if curr_fill is not None:
+                observed = var.get("observed_values") or orig_var.get("observed_values") or []
+                in_observed = any(
+                    _fill_values_match(obs_val, curr_fill, raw_dtype)
+                    for obs_val in observed
+                )
+                if in_observed:
+                    msg = (
+                        f"Adding _FillValue = {curr_fill} updates the metadata header only—"
+                        f"raw array values are not modified, and {curr_fill} already appears "
+                        f"in this variable's data array. Tools with auto-masking enabled will "
+                        f"treat those existing {curr_fill} values as missing data."
+                    )
+                else:
+                    msg = (
+                        f"Adding _FillValue = {curr_fill} updates the metadata header only—"
+                        f"raw array values are not modified, and tools with auto-masking enabled "
+                        f"will treat any values matching {curr_fill} as missing data."
+                    )
+                problems.append(
+                    Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field=field_name,
+                        severity=WARNING,
+                        message=msg,
+                    )
+                )
+            continue
 
         if curr_fill is None:
             if var_type == "coordinate":
