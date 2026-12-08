@@ -22,6 +22,7 @@ from ocean_sites.layouts import(
 )
 from ocean_sites.layouts.modal_header import build_modal_filename_badge
 from ocean_sites.utils.utils import _sanitize_for_json
+from ocean_sites.tasks import export_submission_bundle_task
 from portal_core.constants import (
     _OVERLAY_HIDDEN, 
     _PANEL_CLOSED, 
@@ -229,6 +230,16 @@ def register_callbacks(app):
         grid_rows = _persist_and_refresh_validation_counts(
             state_current_submission, problems
         )
+
+        try:
+            export_submission_bundle_task.delay(
+                submission_id=str(state_current_submission)
+            )
+        except Exception:
+            log.exception(
+                "Failed to enqueue export_submission_bundle_task on upload for submission_id=%s",
+                state_current_submission,
+            )
 
         return (
             metadata_dict,
@@ -517,6 +528,15 @@ def register_callbacks(app):
             filename=filename,
         )
         grid_rows = _persist_and_refresh_validation_counts(submission_id, problems)
+
+        try:
+            export_submission_bundle_task.delay(submission_id=str(submission_id))
+        except Exception:
+            log.exception(
+                "Failed to enqueue export_submission_bundle_task for submission_id=%s",
+                submission_id,
+            )
+            
         errors = [p for p in problems if p['severity'] == 'error']
 
         validation_mode = {'loud_for': submission_id}

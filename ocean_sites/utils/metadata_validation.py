@@ -882,6 +882,11 @@ def validate_metadata(current: dict, original: dict = None,
     for var in variables:
         for p in _validate_variable(var):
             add(p)
+    for p in _fill_value_data_mismatch_problems(
+        variables,
+        (original or {}).get("variables"),
+    ):
+        add(p)
     for p in _flag_data_values_problems(variables):
         add(p)
     for p in _ancillary_variable_problems(variables):
@@ -2262,7 +2267,130 @@ def _parse_flag_values(raw) -> set[str]:
             normalized.add(t)
     return normalized
 
+def _extract_var_fill_raw(var: dict) -> tuple[Any, str]:
+    """Return (raw_fill_value, field_name) from top-level or extra_attrs, or (None, '_FillValue')."""
+    if not isinstance(var, dict):
+        return None, "_FillValue"
 
+    top_fill = _blank_to_none(var.get("fill_value"))
+    if top_fill is not None:
+        return top_fill, "_FillValue"
+
+    extra = var.get("extra_attrs") or {}
+    for key in ("_FillValue", "FillValue_", "FillValue", "fill_value"):
+        if key in extra:
+            val = _blank_to_none(extra.get(key))
+            if val is not None:
+                return val, ("_FillValue" if key == "FillValue_" else key)
+
+    return None, "_FillValue"
+
+
+def _fill_values_match(orig_raw: Any, curr_raw: Any, raw_dtype: str | None) -> bool:
+    orig_num = _parse_numeric(orig_raw)
+    curr_num = _parse_numeric(curr_raw)
+    if orig_num is None or curr_num is None:
+        return str(orig_raw).strip() == str(curr_raw).strip()
+
+    try:
+        dt = np.dtype(raw_dtype) if raw_dtype else None
+    except TypeError:
+        dt = None
+
+    if dt is not None and (np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer)):
+        try:
+            c1 = dt.type(orig_num)
+            c2 = dt.type(curr_num)
+            if np.issubdtype(dt, np.floating):
+                if np.isnan(c1) and np.isnan(c2):
+                    return True
+                if np.isnan(c1) != np.isnan(c2):
+                    return False
+                return bool(c1 == c2 or np.isclose(c1, c2, rtol=1e-6, atol=0.0))
+            return bool(c1 == c2)
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    if isinstance(orig_num, float) and isinstance(curr_num, float):
+        if math.isnan(orig_num) and math.isnan(curr_num):
+            return True
+        return bool(orig_num == curr_num or math.isclose(orig_num, curr_num, rtol=1e-6, atol=0.0))
+    return orig_num == curr_num
+
+
+def _fill_value_data_mismatch_problems(
+    variables: list[dict],
+    original_variables: list[dict] | None,
+) -> list[Problem]:
+    """
+    Allow users to assign a missing _FillValue or remove a forbidden _FillValue
+    from a coordinate variable, while flagging an ERROR if an existing _FillValue
+    is changed to a different value (or stripped from a non-coordinate variable)
+    that no longer matches the raw data array.
+    """
+    if not original_variables:
+        return []
+
+    orig_by_name = {
+        v["name"]: v
+        for v in original_variables
+        if isinstance(v, dict) and v.get("name")
+    }
+    problems: list[Problem] = []
+
+    for var in variables:
+        if not isinstance(var, dict):
+            continue
+        name = var.get("name")
+        if not name or name not in orig_by_name:
+            continue
+
+        orig_var = orig_by_name[name]
+        orig_fill, _ = _extract_var_fill_raw(orig_var)
+        if orig_fill is None:
+            # Original file had no _FillValue: user is allowed to assign one.
+            continue
+
+        curr_fill, field_name = _extract_var_fill_raw(var)
+        var_type = (var.get("var_type") or "").strip().lower()
+        raw_dtype = var.get("dtype") or orig_var.get("dtype")
+
+        if curr_fill is None:
+            if var_type == "coordinate":
+                # Coordinate variables must not have _FillValue; allow removing it.
+                continue
+            problems.append(
+                Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field=field_name,
+                    severity=ERROR,
+                    message=(
+                        f"_FillValue ({orig_fill}) was removed, but the data array was "
+                        f"encoded with {orig_fill} as its fill value. Because this portal "
+                        f"does not modify scientific data values, remove or replace the "
+                        f"fill values in your NetCDF file on your end and re-upload."
+                    ),
+                )
+            )
+        elif not _fill_values_match(orig_fill, curr_fill, raw_dtype):
+            problems.append(
+                Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field=field_name,
+                    severity=ERROR,
+                    message=(
+                        f"_FillValue was changed from {orig_fill} to {curr_fill}, which "
+                        f"does not match the fill values in the data array. Because this "
+                        f"portal does not modify scientific data values, update _FillValue "
+                        f"and the data array in your NetCDF file on your end and re-upload."
+                    ),
+                )
+            )
+
+    return problems
+    
 def _flag_data_values_problems(variables: list[dict]) -> list[Problem]:
     """
     CF §3.5: verify that every non-fill value present in a flag variable's data
