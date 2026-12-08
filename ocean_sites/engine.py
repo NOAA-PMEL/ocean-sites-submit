@@ -33,5 +33,14 @@ class Engine(PortalEngine):
             dcc.Store(id='original-parsed-data-store'), # used to pull in the original metadata to make comparisons to updated metadata
             dcc.Store(id='metadata-diff-store'), # For storing the difference between the uploaded metadata and what's been edited
             dcc.Store(id='metadata-problems-store', data=[]), # Used to store validation problems in the metadata
-            dcc.Store(id='metadata-validation-mode', data={}), 
+            dcc.Store(id='metadata-validation-mode', data={}),
+            dcc.Store(id='ocean-sites-download-nc-store'),
+            dcc.Download(id='ocean-sites-nc-download'),
+            dcc.Store(id='ocean-sites-pending-export-store'),
+            dcc.Interval(
+                id='ocean-sites-export-poll-interval',
+                interval=1500,
+                n_intervals=0,
+                disabled=True,
+            ),
         ]
