@@ -295,7 +295,8 @@ _SPATIAL_AXIS_MIN_FIELDS = {
 
 _AXIS_ORDER = {"T": 0, "Z": 1, "Y": 2, "X": 3}
 
-_FILL_ATTR_RE = re.compile(r"^_?(fill|missing)_?value$", re.IGNORECASE)
+_FILL_VALUE_ALIAS_RE = re.compile(r"^_*fill_?value_*$", re.IGNORECASE)
+_FILL_ATTR_RE = re.compile(r"^_?(fill|missing)_?value_*$", re.IGNORECASE)
 
 _CF_ATTR_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
@@ -2252,20 +2253,38 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
 
     return problems
 
-def _parse_flag_values(raw) -> set[str]:
-    """Normalize `flag_values` (list, comma, semi-colon,space- or pipe- separated) to comparable strings."""
-    if raw is None or raw == "":
-        return set()
-    if isinstance(raw, (list, tuple)):
-        tokens = [str(x).strip() for x in raw if str(x).strip()]
-    else:
-        tokens = [t for t in re.split(r"[\s,;|]+", str(raw).strip()) if t]
+def _is_fill_value_alias(key: str) -> bool:
+    return bool(isinstance(key, str) and _FILL_VALUE_ALIAS_RE.match(key.strip()))
 
-    normalized = set()
-    for t in tokens:
+def _parse_flag_values(raw: Any) -> set[str]:
+    """Normalize a flag_values scalar, list, or comma/space-separated string into canonical tokens."""
+    if raw is None:
+        return set()
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if isinstance(raw, (list, tuple, set)):
+        items = raw
+    elif isinstance(raw, bytes):
+        items = raw.decode("utf-8", errors="replace").replace(",", " ").split()
+    else:
+        s = str(raw).strip()
+        if not s:
+            return set()
+        items = s.split(",") if "," in s else s.split()
+
+    normalized: set[str] = set()
+    for item in items:
+        if isinstance(item, bytes):
+            item = item.decode("utf-8", errors="replace")
+        t = str(item).strip().strip("\x00")
+        if not t:
+            continue
         try:
             f = float(t)
-            normalized.add(str(int(f)) if f.is_integer() else str(f))
+            if math.isnan(f):
+                normalized.add("nan")
+            else:
+                normalized.add(str(int(f)) if f.is_integer() else str(f))
         except ValueError:
             normalized.add(t)
     return normalized
@@ -2280,11 +2299,16 @@ def _extract_var_fill_raw(var: dict) -> tuple[Any, str]:
         return top_fill, "_FillValue"
 
     extra = var.get("extra_attrs") or {}
-    for key in ("_FillValue", "FillValue_", "FillValue", "fill_value"):
-        if key in extra:
-            val = _blank_to_none(extra.get(key))
+    if "_FillValue" in extra:
+        val = _blank_to_none(extra.get("_FillValue"))
+        if val is not None:
+            return val, "_FillValue"
+
+    for key, raw_val in extra.items():
+        if _is_fill_value_alias(key):
+            val = _blank_to_none(raw_val)
             if val is not None:
-                return val, ("_FillValue" if key == "FillValue_" else key)
+                return val, "_FillValue"
 
     return None, "_FillValue"
 
