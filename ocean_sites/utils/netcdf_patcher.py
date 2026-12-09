@@ -20,6 +20,7 @@ class ExportResult:
     patched_variables: list[str] = field(default_factory=list)
     removed_global_attrs: list[str] = field(default_factory=list)
     removed_var_attrs: dict[str, list[str]] = field(default_factory=dict)
+    deleted_variables: list[str] = field(default_factory=list)
     patched_fill_values: list[str] = field(default_factory=list)
     rebuilt_container: bool = False
 
@@ -82,9 +83,10 @@ class NetcdfMetadataPatcher:
 
         with nc.Dataset(src, mode="r") as src_ds:
             fill_changes = self._plan_fill_value_changes(src_ds, meta, orig_meta)
+            deleted_vars = self._plan_deleted_variables(src_ds, meta, orig_meta)
 
         try:
-            if not fill_changes:
+            if not fill_changes and not deleted_vars:
                 shutil.copy2(src, tmp_dst)
                 with nc.Dataset(tmp_dst, mode="r+") as ds:
                     self._patch_global_attrs(ds, meta, orig_meta, result)
@@ -93,12 +95,14 @@ class NetcdfMetadataPatcher:
             else:
                 result.rebuilt_container = True
                 result.patched_fill_values = list(fill_changes.keys())
+                result.deleted_variables = sorted(deleted_vars)
                 self._copy_with_updated_fill_values(
                     src=src,
                     dst=tmp_dst,
                     meta=meta,
                     orig_meta=orig_meta,
                     fill_changes=fill_changes,
+                    deleted_vars=deleted_vars,
                     result=result,
                 )
             os.replace(tmp_dst, dst)
@@ -107,6 +111,21 @@ class NetcdfMetadataPatcher:
             raise
 
         return result
+
+    def _plan_deleted_variables(
+        self,
+        src_ds: nc.Dataset,
+        meta: dict[str, Any],
+        orig_meta: dict[str, Any] | None,
+    ) -> set[str]:
+        if "variables" not in meta:
+            return set()
+        kept_names = {
+            v.get("name")
+            for v in (meta.get("variables") or [])
+            if isinstance(v, dict) and v.get("name")
+        }
+        return {vname for vname in src_ds.variables if vname not in kept_names}
 
     def _plan_fill_value_changes(
         self,
@@ -150,7 +169,8 @@ class NetcdfMetadataPatcher:
         meta: dict[str, Any],
         orig_meta: dict[str, Any] | None,
         fill_changes: dict[str, tuple[bool, Any]],
-        result: ExportResult,
+        deleted_vars: set[str] | None = None,
+        result: ExportResult | None = None,
     ) -> None:
         with nc.Dataset(src, mode="r") as src_ds, nc.Dataset(
             dst, mode="w", format=src_ds.data_model
@@ -167,7 +187,10 @@ class NetcdfMetadataPatcher:
 
             is_nc4 = dst_ds.data_model in ("NETCDF4", "NETCDF4_CLASSIC")
 
+            skip_vars = deleted_vars or set()
             for var_name, src_var in src_ds.variables.items():
+                if var_name in skip_vars:
+                    continue
                 has_orig = "_FillValue" in src_var.ncattrs()
                 orig_fill = src_var.getncattr("_FillValue") if has_orig else None
 
