@@ -147,21 +147,7 @@ def generate_derived_file(
         sha256_path=sha_path,
         sha256=sha_hex,
     )
-
-
-def _assert_filename_matches_data_mode(filename: str, data_mode: str | None) -> None:
-    """Defense-in-depth guard: reject export if OS_ filename DataMode conflicts with data_mode."""
-    stem_parts = Path(filename).stem.split("_")
-    if len(stem_parts) >= 4 and stem_parts[0] == "OS" and data_mode and data_mode.strip():
-        file_mode = stem_parts[3].upper()
-        attr_mode = data_mode.strip()[0].upper()
-        if file_mode != attr_mode:
-            raise ValueError(
-                f"Filename DataMode '{file_mode}' in '{filename}' does not match "
-                f"global_attributes.data_mode '{attr_mode}'."
-            )
-
-
+    
 def export_ocean_sites_submission(
     session: Session,
     submission_id: str,
@@ -170,9 +156,10 @@ def export_ocean_sites_submission(
     source_file_id: int | None = None,
 ) -> SubmissionExportBundle:
     """
-    OceanSITES domain export wrapper: verifies filename/data_mode consistency,
-    patches NetCDF attributes, re-parses to verify readability, persists the
-    FileCategory.GENERATED row + .sha256, and writes NDBC manifest.json.
+    OceanSITES domain export wrapper: patches NetCDF attributes onto a copy of
+    the source file regardless of filename or validation state, re-parses to
+    verify readability, persists FileCategory.GENERATED + .sha256, and writes
+    NDBC manifest.json.
     """
     submission = session.get(Submission, submission_id)
     if submission is None:
@@ -195,7 +182,6 @@ def export_ocean_sites_submission(
 
     global_attrs = edited_metadata_dict.get("global_attributes") or {}
     out_filename = Path(source_file.filename).name
-    _assert_filename_matches_data_mode(out_filename, global_attrs.get("data_mode"))
 
     def _patch_and_verify(src: Path, dst: Path) -> None:
         NetcdfMetadataPatcher().patch(

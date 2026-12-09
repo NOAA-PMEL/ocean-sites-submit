@@ -1,6 +1,7 @@
 import copy
 import numpy as np
 import math
+from datetime import datetime, timezone
 from ocean_sites.models import (
     NetcdfGlobalAttributes, 
     NetcdfDimension, 
@@ -108,7 +109,14 @@ def _strip_invalid_enum_fields(kwargs: dict, enum_field_map: dict, record_label:
         else:
             kwargs[field_name] = matched
 
-def save_all_ocean_sites_metadata(session, submission_id: str, netcdf_metadata_dict: dict, is_new_upload: bool=False) -> list:
+def save_all_ocean_sites_metadata(
+    session,
+    submission_id: str,
+    netcdf_metadata_dict: dict,
+    is_new_upload: bool = False,
+    filename: Optional[str] = None,
+    prior_filename: Optional[str] = None,
+) -> list:   
     """
     netcdf_metadata_dict will be dict formatted like the output of netCDF parser. This function
     will be used to save the data directly after parsing and the edited metadata after 
@@ -137,14 +145,76 @@ def save_all_ocean_sites_metadata(session, submission_id: str, netcdf_metadata_d
         .where(NetcdfGlobalAttributes.oads_metadata_id == oads_metadata_id)
     )
     existing_og_metadata = session.execute(stmt).scalar_one_or_none()
-    
+
     if is_new_upload:
-        # A freshly uploaded/re-uploaded file always becomes the new baseline
-        og_metadata_to_store = copy.deepcopy(netcdf_metadata_dict)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        current_snapshot = copy.deepcopy(netcdf_metadata_dict)
+        if filename:
+            current_snapshot["_filename"] = filename
+
+        prev_fn = (
+            existing_og_metadata.get("_filename")
+            if isinstance(existing_og_metadata, dict)
+            else None
+        ) or prior_filename
+
+        if isinstance(existing_og_metadata, dict) and existing_og_metadata.get("_initial_netcdf_metadata"):
+            initial_snapshot = copy.deepcopy(existing_og_metadata["_initial_netcdf_metadata"])
+            if not initial_snapshot.get("_filename") and prev_fn:
+                initial_snapshot["_filename"] = prev_fn
+        elif isinstance(existing_og_metadata, dict):
+            initial_snapshot = {
+                k: copy.deepcopy(v)
+                for k, v in existing_og_metadata.items()
+                if k not in ("_initial_netcdf_metadata", "_file_history")
+            }
+            if not initial_snapshot.get("_filename") and prev_fn:
+                initial_snapshot["_filename"] = prev_fn
+        else:
+            initial_snapshot = copy.deepcopy(current_snapshot)
+
+        history = list((existing_og_metadata or {}).get("_file_history") or [])
+        if not history and isinstance(existing_og_metadata, dict) and prev_fn and prev_fn != filename:
+            history.append({
+                "version": 1,
+                "filename": prev_fn,
+                "uploaded_at": None,
+            })
+        elif (
+            history
+            and initial_snapshot.get("_filename")
+            and history[0].get("filename") != initial_snapshot.get("_filename")
+        ):
+            history.insert(0, {
+                "version": 1,
+                "filename": initial_snapshot["_filename"],
+                "uploaded_at": None,
+            })
+            for idx, entry in enumerate(history, 1):
+                entry["version"] = idx
+
+        if filename and (not history or history[-1].get("filename") != filename):
+            history.append({
+                "version": len(history) + 1,
+                "filename": filename,
+                "uploaded_at": now_iso,
+            })
+        elif filename and history and history[-1].get("filename") == filename:
+            # Re-uploading a file with the exact same name still increments the version trail
+            history.append({
+                "version": len(history) + 1,
+                "filename": filename,
+                "uploaded_at": now_iso,
+            })
+
+        og_metadata_to_store = {
+            **current_snapshot,
+            "_initial_netcdf_metadata": initial_snapshot,
+            "_file_history": history,
+        }
     elif existing_og_metadata is not None:
         og_metadata_to_store = existing_og_metadata
     else:
-        # deepcopy so later mutatations to netcdf_metadata_dict can't leak into the snapshot
         og_metadata_to_store = copy.deepcopy(netcdf_metadata_dict)
 
     try:
@@ -298,19 +368,26 @@ def load_original_ocean_sites_metadata(session, submission_id: str) -> Optional[
     if oads_metadata_id is None:
         return None
 
-    stmt = (select(NetcdfGlobalAttributes.og_netcdf_metadata)
-            .where(NetcdfGlobalAttributes.oads_metadata_id==oads_metadata_id)
-            )
+    stmt = (
+        select(NetcdfGlobalAttributes.og_netcdf_metadata)
+        .where(NetcdfGlobalAttributes.oads_metadata_id == oads_metadata_id)
+    )
 
     og_dict = session.execute(stmt).scalar_one_or_none()
+    if not og_dict:
+        return og_dict
 
-    # force string fields to be string fields else ui will see them as different (e.g. fill_value of -128 float vs. string)
-    for var in og_dict["variables"]:
-        if var.get("var_type") == "data":
-            var["var_type"] = infer_special_variable_type(var.get("name")) or var["var_type"]
-        for field_name in VARIABLE_STRING_FIELDS:
-            if field_name in var and var[field_name] is not None:
-                var[field_name] = str(var[field_name])
+    def _normalize_snapshot_vars(snapshot: dict) -> None:
+        for var in snapshot.get("variables") or []:
+            if var.get("var_type") == "data":
+                var["var_type"] = infer_special_variable_type(var.get("name")) or var["var_type"]
+            for field_name in VARIABLE_STRING_FIELDS:
+                if field_name in var and var[field_name] is not None:
+                    var[field_name] = str(var[field_name])
+
+    _normalize_snapshot_vars(og_dict)
+    if isinstance(og_dict.get("_initial_netcdf_metadata"), dict):
+        _normalize_snapshot_vars(og_dict["_initial_netcdf_metadata"])
     return og_dict
 
 def build_global_attributes_dict(

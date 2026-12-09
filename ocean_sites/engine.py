@@ -44,3 +44,60 @@ class Engine(PortalEngine):
                 disabled=True,
             ),
         ]
+        
+    def apply_carryover_edits(
+        self, submission_id: str, matched_edits: dict
+    ) -> tuple[dict, dict, list[dict]] | None:
+        from sqlalchemy.orm import Session
+        from portal_core.constants import postgres_engine
+        from portal_core.utils import get_data_files, app_logger as log
+        from portal_core.utils.carryover import apply_matching_edits
+        from ocean_sites.utils import (
+            load_ocean_sites_metadata,
+            load_original_ocean_sites_metadata,
+            save_all_ocean_sites_metadata,
+            validate_metadata,
+        )
+        from ocean_sites.callbacks.save_callbacks import (
+            _check_submission_ownership,
+            _persist_and_refresh_validation_counts,
+        )
+        from ocean_sites.tasks import export_submission_bundle_task
+
+        _check_submission_ownership(submission_id, require_editable=False)
+
+        df_data = get_data_files(submission_id, "data")
+        filename = df_data.iloc[-1]["filename"] if not df_data.empty else None
+
+        with Session(postgres_engine) as session:
+            current = load_ocean_sites_metadata(session, submission_id)
+            og = load_original_ocean_sites_metadata(session, submission_id)
+            if not current or not og:
+                return None
+
+            merged = apply_matching_edits(current, matched_edits)
+            save_all_ocean_sites_metadata(
+                session=session,
+                submission_id=submission_id,
+                netcdf_metadata_dict=merged,
+                is_new_upload=False,
+            )
+
+        merged["_submission_id"] = submission_id
+        merged["_filename"] = filename
+        og["_submission_id"] = submission_id
+        og["_filename"] = filename
+
+        problems = validate_metadata(merged, og, filename=filename)
+        grid_rows = _persist_and_refresh_validation_counts(submission_id, problems)
+
+        try:
+            export_submission_bundle_task.delay(submission_id=str(submission_id))
+        except Exception:
+            log.exception(
+                "Failed to enqueue export_submission_bundle_task after carryover for submission_id=%s",
+                submission_id,
+            )
+
+        load_signal = {**merged, "_original_dict": og}
+        return merged, load_signal, grid_rows

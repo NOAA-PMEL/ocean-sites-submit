@@ -300,19 +300,29 @@ def build_metadata_diff(original: dict, current: dict, issues: list = None) -> d
     original = original or {}
     current = current or {}
 
+    initial_baseline = original.get("_initial_netcdf_metadata") or original
+
     global_diff = diff_global_attributes(
-        original.get("global_attributes"), current.get("global_attributes")
+        initial_baseline.get("global_attributes"), current.get("global_attributes")
     )
     variables_diff = diff_variables(
-        original.get("variables"), current.get("variables")
+        initial_baseline.get("variables"), current.get("variables")
     )
-    issues = find_enum_issues(original, current)
+    issues = find_enum_issues(initial_baseline, current)
 
-    return {
+    diff = {
         "global_attributes": global_diff,
         "variables": variables_diff,
-        "issues": issues
+        "issues": issues,
+        "file_history": original.get("_file_history") or [],
     }
+
+    orig_fn = initial_baseline.get("_filename") or original.get("_filename")
+    curr_fn = current.get("_filename")
+    if orig_fn and curr_fn and orig_fn != curr_fn:
+        diff["filename_change"] = {"original": orig_fn, "current": curr_fn}
+
+    return diff
 
 def summarize_diff_counts(diff: dict) -> dict:
     """
@@ -324,6 +334,9 @@ def summarize_diff_counts(diff: dict) -> dict:
     changed = len(diff["global_attributes"]["changed"])
     added = len(diff["global_attributes"]["added"])
     removed = len(diff["global_attributes"]["removed"])
+
+    if diff.get("filename_change"):
+        changed += 1
 
     added += len(diff["variables"]["added"])
     removed += len(diff["variables"]["removed"])
