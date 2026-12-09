@@ -129,9 +129,10 @@ def register_callbacks(app):
         Output('pending-carryover-edits-store', 'data', allow_duplicate=True),
         Input('newly-uploaded-data-file', 'data'),
         State('current-submission', 'data'),
+        State('original-parsed-data-store', 'data'),
         prevent_initial_call=True
     )
-    def parse_uploaded_netcdf(newly_uploaded_signal, state_current_submission):
+    def parse_uploaded_netcdf(newly_uploaded_signal, state_current_submission, state_original_data):
         """
         Callback to run the OceanSitesNetcdfParser on the .nc file after its uploaded 
         and store that metadata_dict into the parsed-data-store and edited-parsed-data-store.
@@ -220,12 +221,27 @@ def register_callbacks(app):
                             "matched": matched,
                         }
 
+                prior_fn = (
+                    (prior_og or {}).get("_filename")
+                    or (
+                        (state_original_data or {}).get("_filename")
+                        if (state_original_data or {}).get("_submission_id") == state_current_submission
+                        else None
+                    )
+                )
+
                 # Save the normalized metadata as the original snapshot.
                 issues = save_all_ocean_sites_metadata(
                     session=session,
                     submission_id=state_current_submission,
                     netcdf_metadata_dict=metadata_dict,
-                    is_new_upload=True
+                    is_new_upload=True,
+                    filename=filename,
+                    prior_filename=prior_fn,
+                )
+                persisted_og = load_original_ocean_sites_metadata(
+                    session=session,
+                    submission_id=state_current_submission,
                 )
         except Exception as e:
             # Parsed fine, but saving to the DB blew up (session already rolled back)
@@ -235,14 +251,19 @@ def register_callbacks(app):
                 f"Please review metadata in step 3.",
                 style={'color': '#f76f6f', 'fontSize': '12px', 'marginTop': '8px', 'fontWeight': 'bold'}
             ), no_update, no_update, no_update, no_update
-        
+
         metadata_dict['_submission_id'] = state_current_submission
         metadata_dict['_filename'] = filename
-        load_signal = {**metadata_dict, '_original_dict': metadata_dict}
+
+        original_store_payload = copy.deepcopy(persisted_og) if persisted_og else copy.deepcopy(metadata_dict)
+        original_store_payload['_submission_id'] = state_current_submission
+        original_store_payload['_filename'] = filename
+
+        load_signal = {**metadata_dict, '_original_dict': original_store_payload}
 
         problems = validate_metadata(
             metadata_dict,
-            metadata_dict,
+            original_store_payload,
             filename=filename,
         )
         grid_rows = _persist_and_refresh_validation_counts(
@@ -268,7 +289,7 @@ def register_callbacks(app):
                 f"Please review metadata in step 3.",
                 style={'color': '#38d9a9', 'fontSize': '12px', 'marginTop': '8px', 'fontWeight': 'bold'},
             ),
-            metadata_dict,
+            original_store_payload,
             load_signal,
             grid_rows,
             pending_carryover,
@@ -366,7 +387,8 @@ def register_callbacks(app):
         metadata_dict['_filename'] = filename
         if original_dict is not None:
             original_dict['_submission_id'] = state_current_submission
-            original_dict['_filename'] = filename
+            if not original_dict.get('_filename'):
+                original_dict['_filename'] = filename
 
         load_signal = {**metadata_dict, 
                       '_open_modal': should_open,
@@ -744,7 +766,7 @@ def register_callbacks(app):
         every field edit once those inputs feed this store live
         """
         if not original or not current:
-            return None  # clears stale badges immediately while loading
+            return None
         if original.get("_submission_id") != current.get("_submission_id"):
             raise PreventUpdate
 
@@ -852,6 +874,9 @@ def register_callbacks(app):
         counts = summarize_diff_counts(diff)
         total = counts['changed'] + counts['added'] + counts['removed']
         title = f"{total} change{'s' if total != 1 else ''} since import" if total else "No changes since import"
+        history = diff.get("file_history") or []
+        if len(history) > 1:
+            title = f"{title} · {len(history)} file versions"
 
         return title, str(counts['changed']), str(counts['added']), str(counts['removed'])
 

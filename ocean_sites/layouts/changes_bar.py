@@ -89,6 +89,48 @@ def build_ledger_children(diff: dict):
     """Turns build_metadata_diff's cutput into the grouped rows shown when the changed bar is expanded"""
     sections = []
 
+    history = diff.get('file_history') or []
+    if len(history) > 1:
+        trail = []
+        for idx, entry in enumerate(history):
+            if idx > 0:
+                trail.append(html.Span('➔', style={'color': '#555', 'margin': '0 6px'}))
+            is_latest = idx == len(history) - 1
+            trail.append(
+                html.Span(
+                    f"v{entry.get('version', idx + 1)}: {entry.get('filename', '')}",
+                    style={
+                        'fontFamily': 'monospace',
+                        'fontSize': '11px',
+                        'color': '#38d9a9' if is_latest else '#888',
+                    },
+                )
+            )
+        sections.append(
+            _ledger_group(
+                'File history',
+                [
+                    html.Div(
+                        style={
+                            'display': 'flex', 'flexWrap': 'wrap', 'alignItems': 'center',
+                            'padding': '5px 9px', 'backgroundColor': '#1c1c1c',
+                            'border': '1px solid #262626', 'borderRadius': '4px',
+                        },
+                        children=trail,
+                    )
+                ],
+            )
+        )
+
+    fn_change = diff.get('filename_change')
+    if fn_change:
+        sections.append(
+            _ledger_group(
+                'File',
+                [_ledger_item('changed', 'filename', original=fn_change['original'], current=fn_change['current'])],
+            )
+        )
+
     ga = diff.get('global_attributes', {})
     ga_items = (
         [_ledger_item('changed', _clean_field_label(e['field']), original=e['original'], current=e['current']) for e in ga.get('changed', [])]
