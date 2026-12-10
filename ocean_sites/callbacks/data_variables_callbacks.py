@@ -20,22 +20,30 @@ import uuid
 
 _VAR_TYPE_COLORS = {
     'all': '#4f8ef7',
-    'data': '#b968e0',
-    'coordinate': '#38d9a9',
-    'qc': '#f7b44f',
-    'dm': '#63a6ff',
-    'uncertainty': '#f472b6',
-    'instrument': '#cbd5e1'
+    'data': '#4f8ef7',
+    'coordinate': '#4f8ef7',
+    'qc': '#4f8ef7',
+    'dm': '#4f8ef7',
+    'uncertainty': '#4f8ef7',
+    'instrument': '#4f8ef7',
 }
 _VAR_TYPE_LABLES = {
     'all': 'total',
-    'data': 'data',
     'coordinate': 'coordinate',
+    'data': 'data',
     'qc': 'QC',
     'dm': 'DM',
     'uncertainty': 'uncertainty',
     'instrument': 'instrument'
 }
+_VAR_GROUP_ORDER = [
+    ('coordinate', 'Coordinate Variables'),
+    ('data', 'Data Variables'),
+    ('qc', 'QC Variables'),
+    ('dm', 'DM Variables'),
+    ('uncertainty', 'Uncertainty Variables'),
+    ('instrument', 'Instrument Variables'),
+]
 _EXTRA_SECTION_FIELDS = {'ancillary_variables', 'units_metadata'}
 
 def register_callbacks(app):
@@ -345,21 +353,136 @@ def register_callbacks(app):
         ]
 
     @app.callback(
+        Output('nc-var-group-store', 'data'),
+        Output('nc-var-group-btn', 'style'),
+        Input('nc-var-group-btn', 'n_clicks'),
+        Input('current-submission', 'data'),
+        State('nc-var-group-store', 'data'),
+        prevent_initial_call=True,
+    )
+    def toggle_var_grouping(n_clicks, current_submission, is_grouped):
+        trigger = ctx.triggered_id
+        if trigger == 'current-submission':
+            next_grouped = False
+        elif not n_clicks:
+            raise PreventUpdate
+        else:
+            next_grouped = not bool(is_grouped)
+
+        base_style = {
+            'borderRadius': '3px',
+            'fontSize': '10px',
+            'fontWeight': '600',
+            'padding': '4px 8px',
+            'cursor': 'pointer',
+            'textTransform': 'uppercase',
+            'letterSpacing': '.04em',
+            'whiteSpace': 'nowrap',
+            'fontFamily': 'inherit',
+        }
+        if next_grouped:
+            btn_style = {
+                **base_style,
+                'background': 'rgba(79,142,247,.08)',
+                'border': '1px solid rgba(79,142,247,.25)',
+                'color': '#4f8ef7',
+            }
+        else:
+            btn_style = {
+                **base_style,
+                'background': 'transparent',
+                'border': '1px solid #2d2d2d',
+                'color': '#999',
+            }
+        return next_grouped, btn_style
+
+    @app.callback(
+        Output('nc-var-cards-container', 'children', allow_duplicate=True),
+        Input('nc-var-group-store', 'data'),
+        State('nc-vars-store', 'data'),
+        State('nc-var-cards-container', 'children'),
+        prevent_initial_call=True,
+    )
+    def arrange_var_cards_by_group(is_grouped, store, current_children):
+        if not store or not current_children:
+            raise PreventUpdate
+
+        def _extract_cards(nodes):
+            found = {}
+            for node in (nodes or []):
+                if not isinstance(node, dict):
+                    continue
+                props = node.get('props') or {}
+                node_id = props.get('id')
+                if isinstance(node_id, dict) and node_id.get('type') == 'nc-var-card':
+                    found[node_id['index']] = node
+                elif 'children' in props:
+                    nested = props['children']
+                    found.update(_extract_cards(nested if isinstance(nested, list) else [nested]))
+            return found
+
+        cards_by_uid = _extract_cards(current_children)
+        if not cards_by_uid:
+            raise PreventUpdate
+
+        if not is_grouped:
+            return [cards_by_uid[v['uid']] for v in store if v.get('uid') in cards_by_uid]
+
+        grouped_children = []
+        seen_types = set()
+        for vtype, heading in _VAR_GROUP_ORDER:
+            seen_types.add(vtype)
+            group_cards = [
+                cards_by_uid[v['uid']]
+                for v in store
+                if v.get('var_type') == vtype and v.get('uid') in cards_by_uid
+            ]
+            if not group_cards:
+                continue
+            grouped_children.append(
+                html.Div(
+                    id={'type': 'nc-var-group-section', 'index': vtype},
+                    style={'marginBottom': '14px'},
+                    children=[
+                        html.Div(
+                            f"{heading} ({len(group_cards)})",
+                            style={
+                                'fontSize': '11px',
+                                'fontWeight': '600',
+                                'color': '#94a3b8',
+                                'textTransform': 'uppercase',
+                                'letterSpacing': '.05em',
+                                'padding': '4px 2px 6px 2px',
+                                'marginBottom': '6px',
+                                'borderBottom': '1px solid #2d2d2d',
+                            },
+                        ),
+                        *group_cards,
+                    ],
+                )
+            )
+
+        other_cards = [
+            cards_by_uid[v['uid']]
+            for v in store
+            if v.get('var_type') not in seen_types and v.get('uid') in cards_by_uid
+        ]
+        grouped_children.extend(other_cards)
+        return grouped_children
+
+    @app.callback(
         Output({'type': 'nc-var-card', 'index': ALL}, 'style'),
         Output('nc-var-count', 'children', allow_duplicate=True),
         Input('nc-var-filter-store', 'data'),
         Input('nc-vars-store', 'data'),
         Input('nc-var-search', 'value'),
+        Input('nc-var-group-store', 'data'),
         prevent_initial_call=True
     )
-    def filter_var_cards(active_filter, store, search_query):
+    def filter_var_cards(active_filter, store, search_query, is_grouped):
         """
         Shows or hides variable cards based on the active type filter.
         Matches cards by uid order from the store.
-
-        Also fires when nc-vars-store changes (not just the filter store)
-        sow newly loaded/removed variables get the current filter re-applied
-        rather than showing stale visibility.
         """
         current_filter = active_filter if active_filter else 'all'
         color = _VAR_TYPE_COLORS.get(current_filter, '#4f8ef7')
@@ -400,6 +523,34 @@ def register_callbacks(app):
         var_word = 'variable' if visible_count == 1 else 'variables'
         count_text = f'{visible_count} {label} {var_word}'
         return styles, html.Span(count_text, style={'color': color})
+
+    @app.callback(
+        Output({'type': 'nc-var-group-section', 'index': ALL}, 'style'),
+        Input('nc-var-filter-store', 'data'),
+        Input('nc-var-search', 'value'),
+        Input('nc-var-group-store', 'data'),
+        State('nc-vars-store', 'data'),
+        prevent_initial_call=True,
+    )
+    def update_var_group_section_visibility(active_filter, search_query, is_grouped, store):
+        section_types = [match['id']['index'] for match in ctx.outputs_list]
+        if not section_types:
+            return []
+
+        current_filter = active_filter if active_filter else 'all'
+        query = (search_query or '').strip().lower()
+
+        visible_types = {
+            entry.get('var_type')
+            for entry in (store or [])
+            if (current_filter == 'all' or entry.get('var_type') == current_filter)
+            and (not query or query in (entry.get('name') or '').lower())
+        }
+
+        return [
+            {'marginBottom': '14px', 'display': 'block' if vtype in visible_types else 'none'}
+            for vtype in section_types
+        ]
 
     @app.callback(
         Output({'type': 'nc-var-field-dot', 'index': ALL, 'field': ALL}, 'style'),

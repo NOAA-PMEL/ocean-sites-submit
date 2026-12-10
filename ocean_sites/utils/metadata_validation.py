@@ -34,7 +34,7 @@ import os
 import re
 import math
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, asdict
 from typing import Any, Optional
 from urllib.parse import quote
@@ -281,10 +281,8 @@ _VERTICAL_REFERENCES = (
 )
 
 _COORDINATE_VALID_RANGES = {
-    "T": {"valid_min": 0.0, "valid_max": 90000.0},
     "Y": {"valid_min": -90.0, "valid_max": 90.0},
     "X": {"valid_min": -180.0, "valid_max": 180.0},
-    "Z": {"valid_min": 0.0, "valid_max": 12000.0},
 }
 
 _SPATIAL_AXIS_MIN_FIELDS = {
@@ -295,8 +293,8 @@ _SPATIAL_AXIS_MIN_FIELDS = {
 
 _AXIS_ORDER = {"T": 0, "Z": 1, "Y": 2, "X": 3}
 
-_FILL_VALUE_ALIAS_RE = re.compile(r"^_*fill_?value_*$", re.IGNORECASE)
-_FILL_ATTR_RE = re.compile(r"^_?(fill|missing)_?value_*$", re.IGNORECASE)
+_FILL_VALUE_ALIAS_RE = re.compile(r"^_*fill[\s_-]*value_*$", re.IGNORECASE)
+_FILL_ATTR_RE = re.compile(r"^_*(?:fill|missing)[\s_-]*value_*$", re.IGNORECASE)
 
 _CF_ATTR_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
@@ -533,6 +531,20 @@ def _cross_field_problems(
             message=msg,
             also_fields=(lo,),
             field_part="value" if is_extra else None,
+        ))
+
+    end_val, end_is_extra = _get_bound("time_coverage_end")
+    dt_end = _parse_iso8601_utc(end_val)
+    if dt_end is not None and dt_end > datetime.now(timezone.utc):
+        out.append(Problem(
+            scope=GLOBAL,
+            field="time_coverage_end",
+            severity=WARNING,
+            message=(
+                f"time_coverage_end ({end_val}) is in the future relative to the current UTC time."
+            ),
+            invalid_value=str(end_val),
+            field_part="value" if end_is_extra else None,
         ))
     return out
     
@@ -1083,7 +1095,7 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
         or str(name).strip().upper() == "TIME"
         or str(var.get("standard_name") or "").strip().lower() == "time"
     )
-    if axis not in _COORDINATE_VALID_RANGES and not is_time_coord:
+    if axis not in _COORDINATE_VALID_RANGES and axis != "Z" and not is_time_coord:
         return []
 
     extra_attrs = var.get("extra_attrs")
@@ -1131,6 +1143,53 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
                 ),
                 valid_options=[expected],
             ))
+
+    if axis == "Z" or is_time_coord:
+        vmin_present = attr_is_present("valid_min")
+        vmax_present = attr_is_present("valid_max")
+        vmin = attr_number("valid_min") if vmin_present else None
+        vmax = attr_number("valid_max") if vmax_present else None
+        coord_label = "T" if is_time_coord else "Z"
+        for field, present, num in (("valid_min", vmin_present, vmin), ("valid_max", vmax_present, vmax)):
+            if present and num is None:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field=field,
+                    severity=WARNING,
+                    message=f"{coord_label} coordinate '{field}' should be a finite number.",
+                ))
+        if vmin is not None and vmax is not None and vmin > vmax:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field="valid_max",
+                severity=WARNING,
+                message=f"{coord_label} coordinate 'valid_max' ({vmax}) must be >= 'valid_min' ({vmin}).",
+                also_fields=("valid_min",),
+            ))
+        if axis == "Z" and not is_time_coord:
+            pos_val = (attr_value("positive") or "").lower()
+            #max_limit = 50000.0 if pos_val == "up" else 12000.0
+            #min_limit = -500.0 if pos_val == "up" else -50.0
+            max_limit = 50000.0 if pos_val == "up" else 12000.0
+            min_limit = -12000.0 if pos_val == "up" else -50000.0
+            if vmin is not None and vmin < min_limit:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="valid_min",
+                    severity=WARNING,
+                    message=f"Z coordinate valid_min={vmin} is outside typical bounds (>= {min_limit} m).",
+                ))
+            if vmax is not None and vmax > max_limit:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="valid_max",
+                    severity=WARNING,
+                    message=f"Z coordinate valid_max={vmax} exceeds typical physical bounds (<= {max_limit} m).",
+                ))
 
     if is_time_coord:
         raw_units = var.get("units")
@@ -1267,18 +1326,31 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
     if frame_present:
         expected_frame = _VERTICAL_COORDINATE_REFERENCE_FRAMES.get(positive)
         valid_frames = list(_VERTICAL_COORDINATE_REFERENCE_FRAMES.values())
+        expected_epsg = expected_frame.rsplit("::", 1)[-1] if expected_frame else None
+        is_shorthand_match = (
+            expected_epsg is not None
+            and frame is not None
+            and frame != expected_frame
+            and re.search(rf"(?:^|[:/]){re.escape(expected_epsg)}$", frame.strip()) is not None
+        )
         if frame not in valid_frames or (
             expected_frame is not None and frame != expected_frame
         ):
-            message = (
-                f"Z coordinates with positive={positive!r} should use "
-                f"coordinate_reference_frame={expected_frame!r}."
-                if expected_frame is not None
-                else (
+            if is_shorthand_match:
+                message = (
+                    f"Z coordinates with positive={positive!r} recommend the full URN "
+                    f"coordinate_reference_frame={expected_frame!r} (found shorthand {frame!r})."
+                )
+            elif expected_frame is not None:
+                message = (
+                    f"Z coordinates with positive={positive!r} should use "
+                    f"coordinate_reference_frame={expected_frame!r}."
+                )
+            else:
+                message = (
                     "Z coordinate variables should use a valid "
                     "coordinate_reference_frame."
                 )
-            )
             problems.append(Problem(
                 scope=VARIABLE,
                 var_name=name,
@@ -2056,7 +2128,7 @@ def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
             value = value.strip()
         if value is None or value == "":
             continue
-        if isinstance(value, str) and value in _QC_INDICATOR_VALUES:
+        if isinstance(value, str) and value.casefold() in {v.casefold() for v in _QC_INDICATOR_VALUES}:
             continue
 
         problems.append(Problem(
@@ -3276,9 +3348,12 @@ def _temperature_units_metadata_problems(name: str, var: dict) -> list[Problem]:
             message=(
                 f"Variable '{name}' represents a temperature quantity and should "
                 f"include a 'units_metadata' attribute set to one of: "
-                f"{', '.join(repr(v) for v in _UNITS_METADATA_TEMPERATURE_VALUES)}."
+                f"{', '.join(repr(v) for v in _UNITS_METADATA_TEMPERATURE_VALUES)} "
+                f"(CF Conventions v1.11+ §3.1.2)."
             ),
             valid_options=list(_UNITS_METADATA_TEMPERATURE_VALUES),
+            link_text="CF Conventions §3.1.2 (Temperature Units)",
+            link_url="https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#temperature-units",
         )]
 
     if val not in _UNITS_METADATA_TEMPERATURE_VALUES:
@@ -3689,7 +3764,7 @@ def _processing_level_problems(
         value = value.decode(errors="replace")
     if isinstance(value, str):
         value = value.strip()
-        if value in _PROCESSING_LEVEL_VALUES:
+        if value.casefold() in {v.casefold() for v in _PROCESSING_LEVEL_VALUES}:
             return []
 
     return [Problem(
@@ -3794,7 +3869,7 @@ def _seavox_vocabulary_value_problem(
 
     labels, vocabulary_notice = _get_seavox_preferred_labels(collection_id)
 
-    if labels is not None and isinstance(value, str) and value in labels:
+    if labels is not None and isinstance(value, str) and value.casefold() in {lbl.casefold() for lbl in labels}:
         if vocabulary_notice is None:
             return []
         message = (

@@ -132,21 +132,7 @@ def _var_warn_pill_style():
 # Imported Variable Card
 # ----------------------------------------------------------
 def _var_type_badge(var_type: str):
-    """Colored badge matching the VarType enum value."""
-    styles = {
-        'data': {
-            'color': '#b968e0', 'background': 'rgba(185,104,224,.08)', 'border': '1px solid rgba(185,104,224,.12)'},
-        'coordinate': {
-            'color': '#38d9a9', 'background': 'rgba(56,217,169,.08)', 'border': '1px solid rgba(56,217,169,.12)'},
-        'qc': {
-            'color': '#f7b44f', 'background': 'rgba(247,180,79,.08)', 'border': '1px solid rgba(247,180,79,.12)'},
-        'dm': {
-            'color': '#63a6ff', 'background': 'rgba(99,166,255,.08)', 'border': '1px solid rgba(99,166,255,.12)'},
-        'uncertainty': {
-            'color': '#f472b6', 'background': 'rgba(244,114,182,.08)', 'border': '1px solid rgba(244,114,182,.25)'},
-        'instrument': {
-            'color': '#cbd5e1', 'background': 'rgba(203,213,225,.08)', 'border': '1px solid rgba(203,213,225,.15)'}
-    }
+    """Neutral silver badge identifying the VarType role without colliding with status colors."""
     labels = {
         'data': 'Data',
         'coordinate': 'Coord',
@@ -155,7 +141,6 @@ def _var_type_badge(var_type: str):
         'uncertainty': 'Uncertainty',
         'instrument': 'Instrument'
     }
-    s = styles.get(var_type, {})
     return html.Span(
         labels.get(var_type, var_type),
         style={
@@ -163,7 +148,9 @@ def _var_type_badge(var_type: str):
             'padding': '2px 7px',
             'borderRadius': '3px',
             'fontWeight': '600',
-            **s,
+            'color': '#cbd5e1',
+            'background': 'rgba(203,213,225,.08)',
+            'border': '1px solid rgba(203,213,225,.15)',
         }
     )
 
@@ -899,6 +886,25 @@ def create_tab_content():
                             ]
                         ]
                     ),
+                    html.Button(
+                        'Group by Type',
+                        id='nc-var-group-btn',
+                        n_clicks=0,
+                        style={
+                            'background': 'transparent',
+                            'border': '1px solid #2d2d2d',
+                            'borderRadius': '3px',
+                            'color': '#999',
+                            'fontSize': '10px',
+                            'fontWeight': '600',
+                            'padding': '4px 8px',
+                            'cursor': 'pointer',
+                            'textTransform': 'uppercase',
+                            'letterSpacing': '.04em',
+                            'whiteSpace': 'nowrap',
+                            'fontFamily': 'inherit',
+                        },
+                    ),
                     # Removed manually adding variable.
                     # html.Button(
                     #     '+ add variable', 
@@ -970,5 +976,6 @@ def create_tab_content():
 
             # Store: currently active type filter
             dcc.Store(id='nc-var-filter-store', data='all'),
+            dcc.Store(id='nc-var-group-store', data=False),
         ]
     )
