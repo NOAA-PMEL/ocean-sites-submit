@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import logging
 from pathlib import Path
 from typing import Any, Callable
 
@@ -12,6 +13,9 @@ from ocean_sites.utils.ndbc_manifest import (
     resolve_contributor,
     write_ndbc_manifest,
 )
+
+logger = logging.getLogger(__name__)
+
 from ocean_sites.utils.netcdf_parser import OceanSitesNetcdfParser
 from ocean_sites.utils.netcdf_patcher import NetcdfMetadataPatcher
 from portal_core.constants import UPLOAD_DIRECTORY
@@ -36,7 +40,7 @@ class GeneratedFileResult:
 @dataclass
 class SubmissionExportBundle:
     generated: GeneratedFileResult
-    manifest_path: Path
+    manifest_path: Path | None = None
 
 
 def compute_sha256(file_path: str | Path) -> str:
@@ -201,13 +205,23 @@ def export_ocean_sites_submission(
         mime=source_file.mime or NETCDF_MIME,
     )
 
-    contributor = resolve_contributor(submission.dashboard_user)
-    manifest_path = write_ndbc_manifest(
-        nc_filename=generated.output_path.name,
-        site_code=global_attrs.get("site_code", ""),
-        contributor=contributor,
-        output_dir=generated.output_path.parent,
-    )
+    clean_site_code = (global_attrs.get("site_code") or "").strip()
+    manifest_path: Path | None = None
+    if clean_site_code:
+        contributor = resolve_contributor(submission.dashboard_user)
+        manifest_path = write_ndbc_manifest(
+            nc_filename=generated.output_path.name,
+            site_code=clean_site_code,
+            contributor=contributor,
+            output_dir=generated.output_path.parent,
+        )
+    else:
+        stale_manifest = generated.output_path.parent / "manifest.json"
+        stale_manifest.unlink(missing_ok=True)
+        logger.info(
+            "Skipping NDBC manifest.json for submission_id=%s (global_attributes.site_code is blank)",
+            submission_id,
+        )
 
     return SubmissionExportBundle(
         generated=generated,

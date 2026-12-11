@@ -20,22 +20,30 @@ import uuid
 
 _VAR_TYPE_COLORS = {
     'all': '#4f8ef7',
-    'data': '#b968e0',
-    'coordinate': '#38d9a9',
-    'qc': '#f7b44f',
-    'dm': '#63a6ff',
-    'uncertainty': '#f472b6',
-    'instrument': '#cbd5e1'
+    'data': '#4f8ef7',
+    'coordinate': '#4f8ef7',
+    'qc': '#4f8ef7',
+    'dm': '#4f8ef7',
+    'uncertainty': '#4f8ef7',
+    'instrument': '#4f8ef7',
 }
 _VAR_TYPE_LABLES = {
     'all': 'total',
-    'data': 'data',
     'coordinate': 'coordinate',
+    'data': 'data',
     'qc': 'QC',
     'dm': 'DM',
     'uncertainty': 'uncertainty',
     'instrument': 'instrument'
 }
+_VAR_GROUP_ORDER = [
+    ('coordinate', 'Coordinate Variables'),
+    ('data', 'Data Variables'),
+    ('qc', 'QC Variables'),
+    ('dm', 'DM Variables'),
+    ('uncertainty', 'Uncertainty Variables'),
+    ('instrument', 'Instrument Variables'),
+]
 _EXTRA_SECTION_FIELDS = {'ancillary_variables', 'units_metadata'}
 
 def register_callbacks(app):
@@ -345,21 +353,124 @@ def register_callbacks(app):
         ]
 
     @app.callback(
+        Output('nc-var-group-store', 'data'),
+        Output('nc-var-group-btn', 'style'),
+        Output('nc-var-cards-container', 'children', allow_duplicate=True),
+        Input('nc-var-group-btn', 'n_clicks'),
+        State('nc-var-group-store', 'data'),
+        State('nc-vars-store', 'data'),
+        State('nc-var-cards-container', 'children'),
+        prevent_initial_call=True,
+    )
+    def toggle_var_grouping(n_clicks, is_grouped, store, current_children):
+        if not n_clicks or not store or not current_children:
+            raise PreventUpdate
+
+        def _extract_cards(nodes):
+            found = {}
+            for node in (nodes or []):
+                if not isinstance(node, dict):
+                    continue
+                props = node.get('props') or {}
+                node_id = props.get('id')
+                if isinstance(node_id, dict) and node_id.get('type') == 'nc-var-card':
+                    found[node_id['index']] = node
+                elif 'children' in props:
+                    nested = props['children']
+                    found.update(_extract_cards(nested if isinstance(nested, list) else [nested]))
+            return found
+
+        cards_by_uid = _extract_cards(current_children)
+        store_uids = {v.get('uid') for v in store if v.get('uid')}
+        if not cards_by_uid or set(cards_by_uid.keys()) != store_uids:
+            raise PreventUpdate
+
+        next_grouped = not bool(is_grouped)
+        base_style = {
+            'borderRadius': '3px',
+            'fontSize': '10px',
+            'fontWeight': '600',
+            'padding': '4px 8px',
+            'cursor': 'pointer',
+            'textTransform': 'uppercase',
+            'letterSpacing': '.04em',
+            'whiteSpace': 'nowrap',
+            'fontFamily': 'inherit',
+        }
+        if next_grouped:
+            btn_style = {
+                **base_style,
+                'background': 'rgba(79,142,247,.08)',
+                'border': '1px solid rgba(79,142,247,.25)',
+                'color': '#4f8ef7',
+            }
+        else:
+            btn_style = {
+                **base_style,
+                'background': 'transparent',
+                'border': '1px solid #2d2d2d',
+                'color': '#999',
+            }
+
+        if not next_grouped:
+            next_children = [cards_by_uid[v['uid']] for v in store if v.get('uid') in cards_by_uid]
+            return next_grouped, btn_style, next_children
+
+        grouped_children = []
+        seen_types = set()
+        for vtype, heading in _VAR_GROUP_ORDER:
+            seen_types.add(vtype)
+            group_cards = [
+                cards_by_uid[v['uid']]
+                for v in store
+                if v.get('var_type') == vtype and v.get('uid') in cards_by_uid
+            ]
+            if not group_cards:
+                continue
+            grouped_children.append(
+                html.Div(
+                    id={'type': 'nc-var-group-section', 'index': vtype},
+                    style={'marginBottom': '14px'},
+                    children=[
+                        html.Div(
+                            f"{heading} ({len(group_cards)})",
+                            style={
+                                'fontSize': '11px',
+                                'fontWeight': '600',
+                                'color': '#94a3b8',
+                                'textTransform': 'uppercase',
+                                'letterSpacing': '.05em',
+                                'padding': '4px 2px 6px 2px',
+                                'marginBottom': '6px',
+                                'borderBottom': '1px solid #2d2d2d',
+                            },
+                        ),
+                        *group_cards,
+                    ],
+                )
+            )
+
+        other_cards = [
+            cards_by_uid[v['uid']]
+            for v in store
+            if v.get('var_type') not in seen_types and v.get('uid') in cards_by_uid
+        ]
+        grouped_children.extend(other_cards)
+        return next_grouped, btn_style, grouped_children
+
+    @app.callback(
         Output({'type': 'nc-var-card', 'index': ALL}, 'style'),
         Output('nc-var-count', 'children', allow_duplicate=True),
         Input('nc-var-filter-store', 'data'),
         Input('nc-vars-store', 'data'),
         Input('nc-var-search', 'value'),
+        Input('nc-var-group-store', 'data'),
         prevent_initial_call=True
     )
-    def filter_var_cards(active_filter, store, search_query):
+    def filter_var_cards(active_filter, store, search_query, is_grouped):
         """
         Shows or hides variable cards based on the active type filter.
         Matches cards by uid order from the store.
-
-        Also fires when nc-vars-store changes (not just the filter store)
-        sow newly loaded/removed variables get the current filter re-applied
-        rather than showing stale visibility.
         """
         current_filter = active_filter if active_filter else 'all'
         color = _VAR_TYPE_COLORS.get(current_filter, '#4f8ef7')
@@ -400,6 +511,34 @@ def register_callbacks(app):
         var_word = 'variable' if visible_count == 1 else 'variables'
         count_text = f'{visible_count} {label} {var_word}'
         return styles, html.Span(count_text, style={'color': color})
+
+    @app.callback(
+        Output({'type': 'nc-var-group-section', 'index': ALL}, 'style'),
+        Input('nc-var-filter-store', 'data'),
+        Input('nc-var-search', 'value'),
+        Input('nc-var-group-store', 'data'),
+        State('nc-vars-store', 'data'),
+        prevent_initial_call=True,
+    )
+    def update_var_group_section_visibility(active_filter, search_query, is_grouped, store):
+        section_types = [match['id']['index'] for match in ctx.outputs_list]
+        if not section_types:
+            return []
+
+        current_filter = active_filter if active_filter else 'all'
+        query = (search_query or '').strip().lower()
+
+        visible_types = {
+            entry.get('var_type')
+            for entry in (store or [])
+            if (current_filter == 'all' or entry.get('var_type') == current_filter)
+            and (not query or query in (entry.get('name') or '').lower())
+        }
+
+        return [
+            {'marginBottom': '14px', 'display': 'block' if vtype in visible_types else 'none'}
+            for vtype in section_types
+        ]
 
     @app.callback(
         Output({'type': 'nc-var-field-dot', 'index': ALL, 'field': ALL}, 'style'),
@@ -499,14 +638,17 @@ def register_callbacks(app):
         Input('metadata-problems-store', 'data'),
         Input('metadata-validation-mode', 'data'),
         Input('current-submission', 'data'),
-        State('nc-vars-store', 'data'),
+        Input('nc-vars-store', 'data'),
         prevent_initial_call=True
     )
     def update_var_card_errors(problems, mode, submission_id, vars_store):
         """
         Severity counts stay visible on collapsed cards whose bodies mount lazily.
         """
-        #problems = _visible_problems(problems, mode, submission_id)
+        problems = [
+            p for p in (problems or [])
+            if p.get('_submission_id') in (None, submission_id)
+        ]
         error_counts = error_count_by_variable(problems)
         warning_counts = warning_count_by_variable(problems)
         name_by_uid = {v['uid']: v.get('name') for v in (vars_store or [])}
@@ -566,18 +708,44 @@ def register_callbacks(app):
         Input('metadata-validation-mode', 'data'),
         Input('current-submission', 'data'),
         Input({'type': 'nc-var-card-body', 'index': ALL}, 'style'), #  Body style flip on expand/collapse. Without this input, a card opened after the last validation run would mount empty error slots and never fill them
+        Input({'type': 'nc-var-extra-store', 'index': ALL}, 'data'),
         State('nc-vars-store', 'data'),
+        State({'type': 'nc-var-extra-store', 'index': ALL}, 'id'),
         State({'type': 'nc-var-extra-attr-key', 'index': ALL, 'attr_uid': ALL}, 'id'),
         State({'type': 'nc-var-extra-attr-key', 'index': ALL, 'attr_uid': ALL}, 'value'),
         State({'type': 'nc-var-extra-section-err', 'index': ALL}, 'id'),
         prevent_initial_call=True
     )
     def update_var_field_errors(
-        problems, mode, submission_id, body_styles, vars_store, extra_attr_key_ids, extra_attr_key_values, extra_section_err_ids
+        problems, mode, submission_id, body_styles, var_extra_stores, vars_store,
+        var_extra_store_ids, extra_attr_key_ids, extra_attr_key_values, extra_section_err_ids
     ):
-        #problems = _visible_problems(problems, mode, submission_id)
+        problems = [
+            p for p in (problems or [])
+            if p.get('_submission_id') in (None, submission_id)
+        ]
         by_name = variable_problems_by_name(problems)
         name_by_uid = {v['uid']: v.get('name') for v in (vars_store or [])}
+        removed_attr_uids = {
+            entry['uid']
+            for store_list in (var_extra_stores or [])
+            for entry in (store_list or [])
+            if entry.get('removed')
+        }
+        removed_attr_keys_by_uid = {
+            store_id['index']: {
+                (entry.get('key') or '').strip()
+                for entry in (store_list or [])
+                if entry.get('removed') and (entry.get('key') or '').strip()
+            }
+            for store_id, store_list in zip(var_extra_store_ids or [], var_extra_stores or [])
+        }
+        removed_attr_keys = {
+            (entry.get('key') or '').strip()
+            for store_list in (var_extra_stores or [])
+            for entry in (store_list or [])
+            if entry.get('removed') and (entry.get('key') or '').strip()
+        }
 
         err_ids = [m['id'] for m in ctx.outputs_list[0]]
         wrap_ids = [m['id']for m in ctx.outputs_list[1]]
@@ -587,7 +755,9 @@ def register_callbacks(app):
         extra_attr_key_out_ids = [m['id'] for m in ctx.outputs_list[5]]
         extra_attr_key_err_ids = [m['id'] for m in ctx.outputs_list[6]]
         extra_attr_keys = {
-            (id_['index'], id_['attr_uid']): (value or '').strip()
+            (id_['index'], id_['attr_uid']): (
+                None if id_['attr_uid'] in removed_attr_uids else (value or '').strip()
+            )
             for id_, value in zip(extra_attr_key_ids or [], extra_attr_key_values or [])
         }
 
@@ -640,13 +810,16 @@ def register_callbacks(app):
                 field for (uid, _), field in extra_attr_keys.items()
                 if uid == id_['index']
             }
+            removed_for_var = removed_attr_keys_by_uid.get(id_['index'], set())
             extra_section_errors.append([
                 _err_text(
                     problem['message'], problem['severity'],
                     problem.get('link_text'), problem.get('link_url')
                 )
                 for field, probs in field_problems.items()
-                if field in _EXTRA_SECTION_FIELDS and field not in extra_fields
+                if field in _EXTRA_SECTION_FIELDS
+                and field not in extra_fields
+                and field not in removed_for_var
                 for problem in probs
             ])
 

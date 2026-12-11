@@ -1,5 +1,6 @@
 import os
 import copy
+import time
 from sqlalchemy import select
 from dash import Input, Output, State, html, no_update, ALL, ctx
 from dash.exceptions import PreventUpdate
@@ -221,6 +222,15 @@ def register_callbacks(app):
                             "matched": matched,
                         }
 
+                legacy_generated_fn = None
+                if not (prior_og or {}).get("_filename"):
+                    df_gen = get_data_files(state_current_submission, "generated")
+                    if not df_gen.empty:
+                        raw_gen = str(df_gen.iloc[0]["filename"])
+                        candidate = os.path.basename(raw_gen)
+                        if candidate and candidate != filename:
+                            legacy_generated_fn = candidate
+
                 prior_fn = (
                     (prior_og or {}).get("_filename")
                     or (
@@ -228,6 +238,7 @@ def register_callbacks(app):
                         if (state_original_data or {}).get("_submission_id") == state_current_submission
                         else None
                     )
+                    or legacy_generated_fn
                 )
 
                 # Save the normalized metadata as the original snapshot.
@@ -393,6 +404,7 @@ def register_callbacks(app):
         load_signal = {**metadata_dict, 
                       '_open_modal': should_open,
                       '_original_dict': original_dict,
+                      '_load_ts': time.time(),
                       }
 
         log.info("The metadata was successfully loaded from the DB and added to the edited-parsed-data-store")
@@ -707,11 +719,23 @@ def register_callbacks(app):
             raise PreventUpdate
 
         # Guard against premature sync calls during form initialization/loading
+        # (when nc-vars-store is populated or before newly hydrated extra-attr DOM
+        # inputs finish mounting), while still allowing Remove/Undo toggles.
+        triggered_props = {t.get('prop_id') for t in (ctx.triggered or [])}
+        mounted_global_uids = {i['index'] for i in (extra_attr_key_ids or [])}
+        expected_global_uids = {
+            e['uid'] for e in (extra_attrs_store or []) if not e.get('removed')
+        }
+        mounted_var_store_uids = {i['index'] for i in (var_extra_store_ids2 or [])}
+        expected_var_uids = {
+            v['uid'] for v in (vars_store or []) if v.get('uid')
+        }
         if (
             not vars_store
-            or len(ctx.triggered) > 1
-            or ctx.triggered_id in ('nc-vars-store', 'nc-extra-attrs-store')
+            or 'nc-vars-store.data' in triggered_props
             or current_edited_data.get('_submission_id') != submission_id
+            or not expected_global_uids.issubset(mounted_global_uids)
+            or not expected_var_uids.issubset(mounted_var_store_uids)
         ):
             raise PreventUpdate
 

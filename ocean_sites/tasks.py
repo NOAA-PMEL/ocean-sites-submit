@@ -61,7 +61,7 @@ def export_submission_bundle_task(
             "generated_file_id": bundle.generated.generated_file_id,
             "generated_filename": bundle.generated.relative_filename,
             "sha256": bundle.generated.sha256,
-            "manifest_path": str(bundle.manifest_path),
+            "manifest_path": str(bundle.manifest_path) if bundle.manifest_path else None,
         }
         logger.info("Exported OceanSITES submission bundle: %s", result)
         return result
