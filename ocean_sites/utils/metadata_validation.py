@@ -1290,23 +1290,40 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
                     ))
         return problems
 
+    def _matches_crs_urn(raw_frame: Optional[str], canonical_urn: str) -> bool:
+        if not raw_frame:
+            return False
+        cleaned = raw_frame.strip()
+        if cleaned == canonical_urn:
+            return True
+        epsg_code = canonical_urn.rsplit("::", 1)[-1]
+        return re.search(rf"(?:^|[:/]){re.escape(epsg_code)}$", cleaned) is not None
+
     if axis in {"X", "Y"}:
-        expected_attrs = {
-            "coordinate_reference_frame": _HORIZONTAL_COORDINATE_REFERENCE_FRAME,
-            "reference": "WGS84",
-        }
-        for field, expected in expected_attrs.items():
-            if attr_is_present(field) and attr_value(field) != expected:
-                problems.append(Problem(
-                    scope=VARIABLE,
-                    var_name=name,
-                    field=field,
-                    severity=WARNING,
-                    message=(
-                        f"{axis} coordinate variables should use {field}={expected!r}."
-                    ),
-                    valid_options=[expected],
-                ))
+        if attr_is_present("coordinate_reference_frame") and not _matches_crs_urn(
+            attr_value("coordinate_reference_frame"),
+            _HORIZONTAL_COORDINATE_REFERENCE_FRAME,
+        ):
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field="coordinate_reference_frame",
+                severity=WARNING,
+                message=(
+                    f"{axis} coordinate variables should use "
+                    f"coordinate_reference_frame={_HORIZONTAL_COORDINATE_REFERENCE_FRAME!r} (or EPSG::4326)."
+                ),
+                valid_options=[_HORIZONTAL_COORDINATE_REFERENCE_FRAME, "EPSG::4326"],
+            ))
+        if attr_is_present("reference") and attr_value("reference") != "WGS84":
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field="reference",
+                severity=WARNING,
+                message=f"{axis} coordinate variables should use reference='WGS84'.",
+                valid_options=["WGS84"],
+            ))
         return problems
 
     positive_present = attr_is_present("positive")
@@ -1326,38 +1343,27 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
     if frame_present:
         expected_frame = _VERTICAL_COORDINATE_REFERENCE_FRAMES.get(positive)
         valid_frames = list(_VERTICAL_COORDINATE_REFERENCE_FRAMES.values())
-        expected_epsg = expected_frame.rsplit("::", 1)[-1] if expected_frame else None
-        is_shorthand_match = (
-            expected_epsg is not None
-            and frame is not None
-            and frame != expected_frame
-            and re.search(rf"(?:^|[:/]){re.escape(expected_epsg)}$", frame.strip()) is not None
-        )
-        if frame not in valid_frames or (
-            expected_frame is not None and frame != expected_frame
-        ):
-            if is_shorthand_match:
-                message = (
-                    f"Z coordinates with positive={positive!r} recommend the full URN "
-                    f"coordinate_reference_frame={expected_frame!r} (found shorthand {frame!r})."
-                )
-            elif expected_frame is not None:
-                message = (
-                    f"Z coordinates with positive={positive!r} should use "
-                    f"coordinate_reference_frame={expected_frame!r}."
-                )
-            else:
-                message = (
-                    "Z coordinate variables should use a valid "
-                    "coordinate_reference_frame."
-                )
+        if expected_frame is not None:
+            is_valid = _matches_crs_urn(frame, expected_frame)
+            short_epsg = f"EPSG::{expected_frame.rsplit('::', 1)[-1]}"
+            message = (
+                f"Z coordinates with positive={positive!r} should use "
+                f"coordinate_reference_frame={expected_frame!r} (or {short_epsg})."
+            )
+            options = [expected_frame, short_epsg]
+        else:
+            is_valid = any(_matches_crs_urn(frame, candidate) for candidate in valid_frames)
+            message = "Z coordinate variables should use a valid coordinate_reference_frame (EPSG::5829 or EPSG::5831)."
+            options = [*valid_frames, "EPSG::5829", "EPSG::5831"]
+
+        if not is_valid:
             problems.append(Problem(
                 scope=VARIABLE,
                 var_name=name,
                 field="coordinate_reference_frame",
                 severity=WARNING,
                 message=message,
-                valid_options=[expected_frame] if expected_frame else valid_frames,
+                valid_options=options,
             ))
 
     reference = attr_value("reference")
@@ -2628,17 +2634,18 @@ def _sensor_attribute_problems(name: str, var: dict) -> list[Problem]:
         if isinstance(inst_raw, bytes):
             inst_raw = inst_raw.decode(errors="replace")
         if isinstance(inst_raw, str) and inst_raw.strip():
+            inst_name = inst_raw.strip()
             inline_sensor_attrs = sorted(k for k in extra_attrs if _SENSOR_ATTR_RE.match(k))
-            if inline_sensor_attrs:
+            for attr_name in inline_sensor_attrs:
                 problems.append(Problem(
                     scope=VARIABLE,
                     var_name=name,
-                    field="instrument",
+                    field=attr_name,
                     severity=WARNING,
                     message=(
-                        f"Variable '{name}' defines both 'instrument' and inline sensor attribute(s) "
-                        f"({', '.join(inline_sensor_attrs)}). Per OceanSITES §2.4 / §5.3, place "
-                        "sensor_* metadata on the referenced umbrella instrument variable rather than duplicating inline."
+                        f"Both 'instrument' and inline '{attr_name}' are present. "
+                        "OceanSITES §2.4 / §5.3 states sensor_* metadata should be placed on the referenced "
+                        f"umbrella instrument variable ({inst_name}) rather than duplicating inline."
                     ),
                     field_part="key",
                 ))
@@ -3340,6 +3347,7 @@ def _temperature_units_metadata_problems(name: str, var: dict) -> list[Problem]:
     val = raw_val.strip() if isinstance(raw_val, str) else None
 
     if not val:
+        link_text = "CF Conventions §3.1.2"
         return [Problem(
             scope=VARIABLE,
             var_name=name,
@@ -3349,10 +3357,10 @@ def _temperature_units_metadata_problems(name: str, var: dict) -> list[Problem]:
                 f"Variable '{name}' represents a temperature quantity and should "
                 f"include a 'units_metadata' attribute set to one of: "
                 f"{', '.join(repr(v) for v in _UNITS_METADATA_TEMPERATURE_VALUES)} "
-                f"(CF Conventions v1.11+ §3.1.2)."
+                f"({link_text})."
             ),
             valid_options=list(_UNITS_METADATA_TEMPERATURE_VALUES),
-            link_text="CF Conventions §3.1.2 (Temperature Units)",
+            link_text=link_text,
             link_url="https://cfconventions.org/Data/cf-conventions/cf-conventions-1.11/cf-conventions.html#temperature-units",
         )]
 
@@ -3854,6 +3862,7 @@ def _seavox_vocabulary_value_problem(
     vocabulary_name: str,
     scope: str,
     var_name: Optional[str] = None,
+    record: Optional[dict] = None,
 ) -> list[Problem]:
 
     recommendation = None
@@ -3864,12 +3873,17 @@ def _seavox_vocabulary_value_problem(
         value = value.strip()
     is_empty = value is None or value == ""
     link_text = f"{vocabulary_name} ({collection_id}) vocabulary"
-    if is_empty:
+    if is_empty and not (scope == GLOBAL and attribute in ("sea_area", "area")):
         return []
 
     labels, vocabulary_notice = _get_seavox_preferred_labels(collection_id)
 
-    if labels is not None and isinstance(value, str) and value.casefold() in {lbl.casefold() for lbl in labels}:
+    if (
+        not is_empty
+        and labels is not None
+        and isinstance(value, str)
+        and value.casefold() in {lbl.casefold() for lbl in labels}
+    ):
         if vocabulary_notice is None:
             return []
         message = (
@@ -3877,17 +3891,23 @@ def _seavox_vocabulary_value_problem(
             f"be refreshed. {vocabulary_notice}"
         )
     elif labels is None:
-        if not is_empty:
-            message = (
-                f"Could not check {attribute} against the {link_text}. "
-                f"{vocabulary_notice}"
-            )
-            if recommendation:
-                message = f"{message} {recommendation}"
+        if is_empty:
+            return []
+        message = (
+            f"Could not check {attribute} against the {link_text}. "
+            f"{vocabulary_notice}"
+        )
+        if recommendation:
+            message = f"{message} {recommendation}"
     else:
         message = f"{attribute} should be in the {link_text}."
         if vocabulary_notice:
             message = f"{message} {vocabulary_notice}"
+        if scope == GLOBAL and attribute in ("sea_area", "area") and isinstance(record, dict):
+            suggestions = _recommend_sea_areas_for_record(record, limit=3)
+            if suggestions:
+                formatted = ", ".join(f"'{s}'" for s in suggestions)
+                message = f"{message} Suggested matches for these geospatial bounds: {formatted}."
 
     return [Problem(
         scope=scope,
@@ -3901,6 +3921,233 @@ def _seavox_vocabulary_value_problem(
         link_url=_seavox_collection_url(collection_id),
         field_part="value",
     )]
+
+
+_SEAVOX_C19_SPATIAL_CACHE: Optional[list[dict]] = None
+
+
+def _normalize_lon_180(lon: float) -> float:
+    """Wrap longitude into [-180, 180], preserving +180."""
+    if lon == 180.0:
+        return 180.0
+    wrapped = ((lon + 180.0) % 360.0) - 180.0
+    return 180.0 if wrapped == -180.0 and lon > 0 else wrapped
+
+
+def _lon_segments(west: float, east: float) -> list[tuple[float, float]]:
+    """Split a [west, east] longitude span into 1 or 2 non-wrapping [-180, 180] intervals."""
+    w = _normalize_lon_180(west)
+    e = _normalize_lon_180(east)
+    if west == -180.0 and east == 180.0:
+        return [(-180.0, 180.0)]
+    if w <= e:
+        return [(w, e)]
+    return [(w, 180.0), (-180.0, e)]
+
+
+def _lon_span_deg(west: float, east: float) -> float:
+    return sum(max(0.0, hi - lo) for lo, hi in _lon_segments(west, east))
+
+
+def _lon_overlap_deg(w1: float, e1: float, w2: float, e2: float) -> float:
+    total = 0.0
+    for a_lo, a_hi in _lon_segments(w1, e1):
+        for b_lo, b_hi in _lon_segments(w2, e2):
+            lo = max(a_lo, b_lo)
+            hi = min(a_hi, b_hi)
+            if hi > lo:
+                total += hi - lo
+    return total
+
+
+def _lon_contains(
+    outer_w: float,
+    outer_e: float,
+    inner_w: float,
+    inner_e: float,
+    tol: float = 1e-6,
+) -> bool:
+    outer_segs = _lon_segments(outer_w, outer_e)
+    for in_lo, in_hi in _lon_segments(inner_w, inner_e):
+        if in_lo == in_hi:
+            if not any((o_lo - tol) <= in_lo <= (o_hi + tol) for o_lo, o_hi in outer_segs):
+                return False
+        else:
+            covered = sum(
+                max(0.0, min(in_hi, o_hi + tol) - max(in_lo, o_lo - tol))
+                for o_lo, o_hi in outer_segs
+            )
+            if covered + tol < (in_hi - in_lo):
+                return False
+    return True
+
+
+def _get_seavox_c19_spatial_nodes() -> list[dict]:
+    """Load and cache C19 concepts that embed Spatial_Coverage bounding boxes."""
+    global _SEAVOX_C19_SPATIAL_CACHE
+    if _SEAVOX_C19_SPATIAL_CACHE is not None:
+        return _SEAVOX_C19_SPATIAL_CACHE
+
+    nodes: list[dict] = []
+    try:
+        current_dir = os.path.dirname(__file__)
+        json_path = os.path.join(current_dir, "..", "assets", "seavox_C19.json")
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        for entry in data.get("@graph", []):
+            if not isinstance(entry, dict):
+                continue
+            if "/collection/C19/current/" not in str(entry.get("@id", "")):
+                continue
+            if entry.get("owl:deprecated") is True:
+                continue
+
+            pref = entry.get("skos:prefLabel")
+            label = pref.get("@value") if isinstance(pref, dict) else pref
+            if not isinstance(label, str) or not label.strip():
+                continue
+            label = label.strip()
+
+            defn = entry.get("skos:definition")
+            raw_defn = defn.get("@value") if isinstance(defn, dict) else defn
+            if not isinstance(raw_defn, str) or "Spatial_Coverage" not in raw_defn:
+                continue
+
+            try:
+                parsed_defn = json.loads(raw_defn)
+            except Exception:
+                continue
+            sc = parsed_defn.get("Spatial_Coverage") or (parsed_defn.get("node") or {}).get("Spatial_Coverage")
+            if not isinstance(sc, dict):
+                continue
+
+            try:
+                south = float(sc["Southernmost_latitude"])
+                north = float(sc["Northernmost_latitude"])
+                west = float(sc["Westernmost_longitude"])
+                east = float(sc["Easternmost_longitude"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            if not all(math.isfinite(v) for v in (south, north, west, east)):
+                continue
+            if south > north:
+                south, north = north, south
+
+            lat_span = max(0.01, north - south)
+            lon_span = max(0.01, _lon_span_deg(west, east))
+            nodes.append({
+                "label": label,
+                "south": south,
+                "north": north,
+                "west": west,
+                "east": east,
+                "area": lat_span * lon_span,
+            })
+    except Exception:
+        nodes = []
+
+    _SEAVOX_C19_SPATIAL_CACHE = nodes
+    return nodes
+
+
+def recommend_sea_areas(
+    lat_min: Any,
+    lat_max: Any,
+    lon_min: Any,
+    lon_max: Any,
+    limit: int = 3,
+) -> list[str]:
+    """Return 1-3 SeaVoX C19 prefLabels matching the given geospatial lat/lon bounds."""
+    try:
+        s_lat = float(lat_min)
+        n_lat = float(lat_max)
+        w_lon = float(lon_min)
+        e_lon = float(lon_max)
+    except (TypeError, ValueError):
+        return []
+
+    if not all(math.isfinite(v) for v in (s_lat, n_lat, w_lon, e_lon)):
+        return []
+    if s_lat > n_lat or not (-90.0 <= s_lat <= 90.0 and -90.0 <= n_lat <= 90.0):
+        return []
+    if not (-180.0 <= w_lon <= 360.0 and -180.0 <= e_lon <= 360.0):
+        return []
+
+    nodes = _get_seavox_c19_spatial_nodes()
+    if not nodes:
+        return []
+
+    is_point_lat = abs(n_lat - s_lat) < 1e-6
+    is_point_lon = abs(_normalize_lon_180(e_lon) - _normalize_lon_180(w_lon)) < 1e-6
+    query_area = max(1e-4, (n_lat - s_lat) * _lon_span_deg(w_lon, e_lon))
+
+    containing: list[tuple[float, str]] = []
+    overlapping: list[tuple[float, float, str]] = []
+
+    for node in nodes:
+        ns, nn, nw, ne = node["south"], node["north"], node["west"], node["east"]
+        lat_inside = (ns - 1e-6) <= s_lat and n_lat <= (nn + 1e-6)
+        lon_inside = _lon_contains(nw, ne, w_lon, e_lon)
+        if lat_inside and lon_inside:
+            containing.append((node["area"], node["label"]))
+            continue
+
+        lat_ov = min(n_lat, nn) - max(s_lat, ns)
+        if is_point_lat and (ns - 1e-6) <= s_lat <= (nn + 1e-6):
+            lat_ov = 1e-2
+        if lat_ov <= 0:
+            continue
+
+        lon_ov = _lon_overlap_deg(w_lon, e_lon, nw, ne)
+        if is_point_lon and _lon_contains(nw, ne, w_lon, e_lon):
+            lon_ov = 1e-2
+        if lon_ov <= 0:
+            continue
+
+        ov_area = lat_ov * lon_ov
+        coverage_ratio = min(1.0, ov_area / query_area)
+        overlapping.append((-coverage_ratio, node["area"], node["label"]))
+
+    containing.sort(key=lambda item: (item[0], item[1]))
+    overlapping.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    picks: list[str] = []
+    seen: set[str] = set()
+    for _, lbl in containing:
+        if lbl not in seen:
+            seen.add(lbl)
+            picks.append(lbl)
+            if len(picks) >= limit:
+                return picks
+
+    for _, _, lbl in overlapping:
+        if lbl not in seen:
+            seen.add(lbl)
+            picks.append(lbl)
+            if len(picks) >= limit:
+                return picks
+
+    return picks
+
+
+def _recommend_sea_areas_for_record(record: dict, limit: int = 3) -> list[str]:
+    extra = record.get("extra_global_attrs")
+    extra_dict = extra if isinstance(extra, dict) else {}
+
+    def _bound(name: str):
+        val = record.get(name)
+        return val if val is not None else extra_dict.get(name)
+
+    return recommend_sea_areas(
+        _bound("geospatial_lat_min"),
+        _bound("geospatial_lat_max"),
+        _bound("geospatial_lon_min"),
+        _bound("geospatial_lon_max"),
+        limit=limit,
+    )
+
 
 def _seavox_vocabulary_problems(
     record: Any, scope: str, var_name: Optional[str] = None
@@ -3922,6 +4169,7 @@ def _seavox_vocabulary_problems(
             vocabulary_name,
             scope,
             var_name,
+            record=record if scope == GLOBAL else None,
         ))
         if recommendation:
             has_canonical = attribute == "area" and "sea_area" in attributes

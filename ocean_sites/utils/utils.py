@@ -448,11 +448,18 @@ def build_variables_list(
     flag_values_map = _by_uids(flag_values_ids, flag_values_values)
     flag_meanings_map = _by_uids(flag_meanings_ids, flag_meanings_values)
 
-    # Build removed uids per variable
+    # Build per-variable store lookup and removed uids
+    store_by_uid = {}
     removed_by_var = {}
     for entry in (var_extra_stores or []):
         var_uid = entry['id']['index']
-        removed_by_var[var_uid] = {e['uid'] for e in (entry.get('data') or []) if e.get('removed')}
+        entries = entry.get('data') or []
+        store_by_uid[var_uid] = entries
+        removed_by_var[var_uid] = {e['uid'] for e in entries if e.get('removed')}
+
+    mounted_extra_var_uids = {
+        k_id['index'] for k_id in (var_extra_attr_key_ids or [])
+    }
 
     extra_var_attrs_map = {}
     for k_id, k_val, v_val in zip(var_extra_attr_key_ids or [], var_extra_attr_key_values or [], var_extra_attr_value_values or []):
@@ -482,17 +489,19 @@ def build_variables_list(
             # input stays empty rather than resurrecting the stored value
             return live_map[uid] if uid in live_map else attrs.get(field)
 
-        if uid in mounted:
+        if uid in mounted and (uid in mounted_extra_var_uids or not store_by_uid.get(uid)):
             extra = extra_var_attrs_map.get(uid, {})
-        else:
+        elif uid in store_by_uid:
             # Unmounted card: derive extras from its store (respects removed flags)
-            store_entries = next(
-                (e.get('data') or [] for e in (var_extra_stores or []) if e['id']['index'] == uid), [])
+            store_entries = store_by_uid[uid]
             extra = {
                 (e.get('key') or '').strip(): e.get('value')
                 for e in store_entries
                 if not e.get('removed') and (e.get('key') or '').strip()
             }
+        else:
+            # Store not mounted yet during hydration: preserve stored extra_attrs
+            extra = dict(attrs.get('extra_attrs') or {})
 
         variable_dict = {
             "name": var.get('name'), "var_type": var_type, "dtype": var.get('dtype'),

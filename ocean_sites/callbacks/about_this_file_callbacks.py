@@ -149,13 +149,15 @@ def register_callbacks(app):
         Output('nc-dimension-strip', 'children'),
         Output('metadata-problems-store', 'data', allow_duplicate=True),
         Output('metadata-diff-store', 'data', allow_duplicate=True),
-        Output('metadata-ready-store', 'data'),                         # <-- MOVED HERE
-        Output('open-metadata-store', 'data', allow_duplicate=True),    # <-- MOVED HERE
+        Output('metadata-ready-store', 'data'),                         
+        Output('open-metadata-store', 'data', allow_duplicate=True),   
+        Output('nc-var-group-store', 'data', allow_duplicate=True),
+        Output('nc-var-group-btn', 'style', allow_duplicate=True),
 
-        Input('metadata-load-signal-store', 'data'),                    # <-- ONLY INPUT
-        State('current-submission', 'data'),                            # <-- DEMOTED TO STATE
+        Input('metadata-load-signal-store', 'data'),                    
+        State('current-submission', 'data'),                           
         State('original-parsed-data-store', 'data'),
-        State('metadata-modal-overlay', 'style'),                       # <-- ADDED
+        State('metadata-modal-overlay', 'style'),                       
         prevent_initial_call='initial_duplicate'
     )
     def load_and_render_metadata_from_db(metadata_store, submission_id, original_store, modal_style):
@@ -204,6 +206,20 @@ def register_callbacks(app):
                 )
             ]
 
+            default_group_btn_style = {
+                'borderRadius': '3px',
+                'fontSize': '10px',
+                'fontWeight': '600',
+                'padding': '4px 8px',
+                'cursor': 'pointer',
+                'textTransform': 'uppercase',
+                'letterSpacing': '.04em',
+                'whiteSpace': 'nowrap',
+                'fontFamily': 'inherit',
+                'background': 'transparent',
+                'border': '1px solid #2d2d2d',
+                'color': '#999',
+            }
             return (
                 empty_msg,  # nc-extra-attrs-container
                 [],         # nc-extra-attrs-store
@@ -217,6 +233,8 @@ def register_callbacks(app):
                 [], None,
                 ready_signal,
                 next_open_store,
+                False,
+                default_group_btn_style,
             )
 
         # 1. Coerce invalid enum values & compute problems BEFORE building extra-attr rows
@@ -228,16 +246,27 @@ def register_callbacks(app):
         normalized_meta = {**metadata_store, "global_attributes": normalized_global}
 
         sub_id = metadata_store.get('_submission_id')
-        problems = validate_metadata(normalized_meta, original_store)
+        effective_original = metadata_store.get('_original_dict')
+        if not isinstance(effective_original, dict) or (
+            effective_original.get('_submission_id') not in (None, sub_id)
+        ):
+            effective_original = (
+                original_store
+                if isinstance(original_store, dict)
+                and original_store.get('_submission_id') in (None, sub_id)
+                else None
+            )
+
+        problems = validate_metadata(normalized_meta, effective_original)
         for p in problems:
             p['_submission_id'] = sub_id
-        diff = build_metadata_diff(original_store, normalized_meta) if original_store else None
+        diff = build_metadata_diff(effective_original, normalized_meta) if effective_original else None
 
         extra_problem_map = global_extra_problems_by_field(problems)
 
         # 2. Extra global attributes (baked with initial key/value problems on frame 1)
         original_extra_global = (
-            (original_store or {}).get("global_attributes", {}).get("extra_global_attrs", {}) or {}
+            (effective_original or {}).get("global_attributes", {}).get("extra_global_attrs", {}) or {}
         )
 
         extra_attrs_store = []
@@ -331,6 +360,20 @@ def register_callbacks(app):
         dimensions = metadata_store.get("dimensions", [])
         dimensions_children = [_dimension_strip(dimensions)]
 
+        default_group_btn_style = {
+            'borderRadius': '3px',
+            'fontSize': '10px',
+            'fontWeight': '600',
+            'padding': '4px 8px',
+            'cursor': 'pointer',
+            'textTransform': 'uppercase',
+            'letterSpacing': '.04em',
+            'whiteSpace': 'nowrap',
+            'fontFamily': 'inherit',
+            'background': 'transparent',
+            'border': '1px solid #2d2d2d',
+            'color': '#999',
+        }
         return (
             extra_global_attrs_children,
             extra_attrs_store,
@@ -357,6 +400,8 @@ def register_callbacks(app):
             diff,
             ready_signal,
             next_open_store,
+            False,
+            default_group_btn_style,
         )
 
     @app.callback(
@@ -474,12 +519,13 @@ def register_callbacks(app):
         Output({'type': 'nc-extra-attr-value', 'index': ALL}, 'className'),
         Input('metadata-problems-store', 'data'),
         Input({'type': 'nc-extra-attr-key', 'index': ALL}, 'value'),
+        Input('nc-extra-attrs-store', 'data'),
         State({'type': 'nc-extra-attr-key', 'index': ALL}, 'id'),
         State('current-submission', 'data'),
         prevent_initial_call=True
     )
     def update_extra_attr_field_errors(
-        problems, extra_attr_key_values, extra_attr_key_ids, submission_id
+        problems, extra_attr_key_values, extra_attrs_store, extra_attr_key_ids, submission_id
     ):
         if not extra_attr_key_ids or problems is None:
             raise PreventUpdate
@@ -488,9 +534,12 @@ def register_callbacks(app):
             p for p in problems
             if p.get('_submission_id') in (None, submission_id)
         ]
+        removed_uids = {
+            e['uid'] for e in (extra_attrs_store or []) if e.get('removed')
+        }
 
         extra_attr_keys = {
-            id_['index']: (value or '').strip()
+            id_['index']: None if id_['index'] in removed_uids else (value or '').strip()
             for id_, value in zip(extra_attr_key_ids, extra_attr_key_values or [])
         }
         extra_attr_problems = global_extra_problems_by_field(problems)
@@ -503,7 +552,7 @@ def register_callbacks(app):
         extra_attr_key_errors = []
         for id_ in key_err_ids:
             field = extra_attr_keys.get(id_['index'])
-            p = (extra_attr_problems.get(field) or {}).get('key')
+            p = (extra_attr_problems.get(field) or {}).get('key') if field else None
             extra_attr_key_errors.append(
                 _err_text(p['message'], p['severity'])
                 if p and p['field'] == field else []
@@ -512,7 +561,7 @@ def register_callbacks(app):
         extra_attr_key_classes = []
         for id_ in key_cls_ids:
             field = extra_attr_keys.get(id_['index'])
-            p = (extra_attr_problems.get(field) or {}).get('key')
+            p = (extra_attr_problems.get(field) or {}).get('key') if field else None
             extra_attr_key_classes.append(
                 f"nc-extra-attr-key is-{p['severity']}" if p else 'nc-extra-attr-key'
             )
@@ -520,7 +569,7 @@ def register_callbacks(app):
         extra_attr_errors = []
         for id_ in val_err_ids:
             field = extra_attr_keys.get(id_['index'])
-            p = (extra_attr_problems.get(field) or {}).get('value')
+            p = (extra_attr_problems.get(field) or {}).get('value') if field else None
             extra_attr_errors.append(
                 _err_text(
                     p['message'], p['severity'], p.get('link_text'), p.get('link_url')
@@ -531,7 +580,7 @@ def register_callbacks(app):
         extra_attr_value_classes = []
         for id_ in val_cls_ids:
             field = extra_attr_keys.get(id_['index'])
-            p = (extra_attr_problems.get(field) or {}).get('value')
+            p = (extra_attr_problems.get(field) or {}).get('value') if field else None
             extra_attr_value_classes.append(
                 f"nc-extra-attr-value is-{p['severity']}" if p else 'nc-extra-attr-value'
             )
