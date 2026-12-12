@@ -116,7 +116,8 @@ def save_all_ocean_sites_metadata(
     is_new_upload: bool = False,
     filename: Optional[str] = None,
     prior_filename: Optional[str] = None,
-) -> list:   
+    refresh_baseline: bool = False,
+) -> list: 
     """
     netcdf_metadata_dict will be dict formatted like the output of netCDF parser. This function
     will be used to save the data directly after parsing and the edited metadata after 
@@ -158,7 +159,9 @@ def save_all_ocean_sites_metadata(
             else None
         ) or prior_filename
 
-        if isinstance(existing_og_metadata, dict) and existing_og_metadata.get("_initial_netcdf_metadata"):
+        if refresh_baseline:
+            initial_snapshot = copy.deepcopy(current_snapshot)
+        elif isinstance(existing_og_metadata, dict) and existing_og_metadata.get("_initial_netcdf_metadata"):
             initial_snapshot = copy.deepcopy(existing_og_metadata["_initial_netcdf_metadata"])
             if not initial_snapshot.get("_filename") and prev_fn:
                 initial_snapshot["_filename"] = prev_fn
@@ -448,14 +451,16 @@ def build_variables_list(
     flag_values_map = _by_uids(flag_values_ids, flag_values_values)
     flag_meanings_map = _by_uids(flag_meanings_ids, flag_meanings_values)
 
-    # Build per-variable store lookup and removed uids
+    # Build per-variable store lookup and removed uids (skip unhydrated None stores)
     store_by_uid = {}
     removed_by_var = {}
     for entry in (var_extra_stores or []):
         var_uid = entry['id']['index']
-        entries = entry.get('data') or []
-        store_by_uid[var_uid] = entries
-        removed_by_var[var_uid] = {e['uid'] for e in entries if e.get('removed')}
+        raw_data = entry.get('data')
+        if raw_data is None:
+            continue
+        store_by_uid[var_uid] = raw_data
+        removed_by_var[var_uid] = {e['uid'] for e in raw_data if e.get('removed')}
 
     mounted_extra_var_uids = {
         k_id['index'] for k_id in (var_extra_attr_key_ids or [])
@@ -489,10 +494,10 @@ def build_variables_list(
             # input stays empty rather than resurrecting the stored value
             return live_map[uid] if uid in live_map else attrs.get(field)
 
-        if uid in mounted and (uid in mounted_extra_var_uids or not store_by_uid.get(uid)):
+        if uid in mounted and uid in mounted_extra_var_uids:
             extra = extra_var_attrs_map.get(uid, {})
         elif uid in store_by_uid:
-            # Unmounted card: derive extras from its store (respects removed flags)
+            # Derive extras from its store (respects removed flags)
             store_entries = store_by_uid[uid]
             extra = {
                 (e.get('key') or '').strip(): e.get('value')
@@ -500,7 +505,7 @@ def build_variables_list(
                 if not e.get('removed') and (e.get('key') or '').strip()
             }
         else:
-            # Store not mounted yet during hydration: preserve stored extra_attrs
+            # Store not mounted/hydrated yet: preserve stored extra_attrs
             extra = dict(attrs.get('extra_attrs') or {})
 
         variable_dict = {

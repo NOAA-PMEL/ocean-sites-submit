@@ -188,6 +188,33 @@ class OceanSitesNetcdfParser:
         except Exception as e:
             log.error(f"An unexpected error occurred while reading netcdf dimensions: {e}")
         
+    @staticmethod
+    def _extract_coordinate_bounds(var: xr.DataArray) -> dict | None:
+        """Return {'min': float, 'max': float} for a numeric coordinate variable, masking fill values."""
+        if var.size == 0 or var.size > 1_000_000:
+            return None
+        if not np.issubdtype(var.dtype, np.number) or np.issubdtype(var.dtype, np.bool_):
+            return None
+        try:
+            arr = np.asarray(var.values, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+
+        mask = np.isfinite(arr)
+        for fill_key in ("_FillValue", "missing_value"):
+            if fill_key in var.attrs:
+                try:
+                    fv = float(var.attrs[fill_key])
+                    if np.isfinite(fv):
+                        mask &= ~np.isclose(arr, fv, rtol=1e-6, atol=1e-6)
+                except (TypeError, ValueError):
+                    pass
+
+        valid = arr[mask]
+        if valid.size == 0:
+            return None
+        return {"min": float(np.min(valid)), "max": float(np.max(valid))}
+
     def read_variables(self):
         variables = []
 
@@ -202,6 +229,9 @@ class OceanSitesNetcdfParser:
                     self.DIMENSIONS: list(var.dims),
                     self.EXTRA_ATTRS: attribute_dict,
                     } | required_fields # merge with required fields
+                bounds = self._extract_coordinate_bounds(var)
+                if bounds is not None:
+                    var_info[self.OBSERVED_VALUES] = bounds
                 variables.append(var_info)
         except Exception as e:
             log.error(f"An unexpected error occurred while reading netcdf coordinate variables: {e}")
