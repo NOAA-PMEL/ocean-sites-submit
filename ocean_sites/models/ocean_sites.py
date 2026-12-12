@@ -395,7 +395,7 @@ class NetcdfVariable(Base):
     extra_attrs: Mapped[Optional[dict]] = mapped_column(
         JSONB, nullable=True, info={"label": "Extra Attributes"}
     )
-    observed_values: Mapped[Optional[list]] = mapped_column(
+    observed_values: Mapped[Optional[list | dict]] = mapped_column(
         JSONB, nullable=True, info={"label": "Observed Values"}
     )
 
@@ -427,7 +427,7 @@ class NetcdfVariableBaseSchema(BaseModel):
     dtype: str
     dimensions: str
     extra_attrs: Optional[dict] = None
-    observed_values: Optional[list] = None
+    observed_values: Optional[list | dict] = None
 
 class NetcdfCoordinateVariableSchema(NetcdfVariableBaseSchema):
     """Strict schema for coordinate variables"""

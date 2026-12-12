@@ -178,13 +178,13 @@ def _err_text(
             'fontSize': '11px',
             'marginTop': '5px',
             'display': 'flex',
-            'alignItems': 'center',
+            'alignItems': 'flex-start',
             'gap': '4px',
             'fontWeight': '500'
         },
         children=[
-            html.Span("✕" if is_error else "⚠️", style={'fontSize': '10px'}),
-            html.Span(message_children)
+            html.Span("✕" if is_error else "⚠️", style={'fontSize': '10px', 'marginTop': '1px'}),
+            html.Span(message_children, style={'whiteSpace': 'pre-line'})
         ]
     )
 # -----------------------------------------------------------------------------

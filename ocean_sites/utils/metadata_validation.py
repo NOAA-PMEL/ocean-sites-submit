@@ -210,6 +210,10 @@ _QC_FLAG_MEANINGS = (
     "interpolated_value",
     "missing_value",
 )
+_LEGACY_QC_INDICATOR_MAP = {
+    str(code): meaning.replace("_", " ")
+    for code, meaning in zip(_QC_FLAG_VALUES, _QC_FLAG_MEANINGS)
+}
 _VALID_QC_DTYPES = {"int8", "byte", "i1", "|i1"}
 
 _QC_INDICATOR_VALUES = (
@@ -222,6 +226,17 @@ _QC_INDICATOR_VALUES = (
     "interpolated value",
     "missing value",
 )
+
+_LEGACY_QC_PROCEDURE_MAP = {
+    "0": "No QC performed",
+    "1": "Ranges applied, bad data flagged",
+    "2": "Data interpolated",
+    "3": "Sensor malfunctioning (data possibly useful)",
+    "4": "Data missing",
+    "5": "Data manually reviewed",
+    "6": "Data verified against model or other contextual information",
+    "7": "Other QC process applied",
+}
 
 _GLOBAL_VOCAB_RULES = (
     ("QC_indicator", ("unknown", "excellent", "probably good", "mixed"), True),
@@ -245,6 +260,10 @@ _GLOBAL_VOCAB_MAP = {
 
 _CF_CONVENTION_RE = re.compile(r"\bCF-\d+(?:\.\d+)*\b")
 _OCEANSITES_CONVENTION_RE = re.compile(r"\bOceanSITES\b")
+_OTHER_QC_PROCESS_PREFIX_RE = re.compile(
+    r"^other qc process applied\s*[:;\-(,]\s*\S+",
+    re.IGNORECASE,
+)
 
 _PROCESSING_LEVEL_VALUES = (
     "Raw instrument data",
@@ -318,8 +337,8 @@ _SENSOR_MOUNT_VALUES = (
 _SENSOR_ORIENTATION_VALUES = ("downward", "upward", "horizontal")
 
 _UNITS_METADATA_TEMPERATURE_VALUES = (
-    "temperature: difference",
     "temperature: on_scale",
+    "temperature: difference",
     "temperature: unknown",
 )
 
@@ -547,7 +566,153 @@ def _cross_field_problems(
             field_part="value" if end_is_extra else None,
         ))
     return out
-    
+
+def _geospatial_observed_bounds_problems(g: dict, variables: Any) -> list[Problem]:
+    """Compare reported geospatial_*_min/max against parsed coordinate array min/max."""
+    if not isinstance(variables, list):
+        return []
+
+    extra_globals = g.get("extra_global_attrs") or {}
+
+    def _get_bound(field: str) -> tuple[Optional[float], Any, bool]:
+        raw = None
+        is_extra = False
+        if field in g and g.get(field) is not None:
+            raw = g.get(field)
+        elif isinstance(extra_globals, dict) and field in extra_globals:
+            raw = extra_globals.get(field)
+            is_extra = True
+        if raw is None or isinstance(raw, bool):
+            return None, None, is_extra
+        try:
+            num = float(raw)
+        except (TypeError, ValueError):
+            return None, raw, is_extra
+        return (num if math.isfinite(num) else None), raw, is_extra
+
+    axis_observed: dict[str, dict] = {}
+    for var in variables:
+        if not isinstance(var, dict):
+            continue
+        obs = var.get("observed_values")
+        if not isinstance(obs, dict) or "min" not in obs or "max" not in obs:
+            continue
+        try:
+            obs_min = float(obs["min"])
+            obs_max = float(obs["max"])
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(obs_min) and math.isfinite(obs_max)):
+            continue
+
+        extra_attrs = var.get("extra_attrs") if isinstance(var.get("extra_attrs"), dict) else {}
+        axis = (var.get("axis") or extra_attrs.get("axis") or "").strip().upper()
+        name = str(var.get("name") or "").strip().upper()
+        std_name = str(var.get("standard_name") or extra_attrs.get("standard_name") or "").strip().lower()
+        units = str(var.get("units") or extra_attrs.get("units") or "").strip().lower()
+
+        if axis not in ("Y", "X", "Z"):
+            if name in ("LATITUDE", "LAT") or std_name == "latitude":
+                axis = "Y"
+            elif name in ("LONGITUDE", "LON") or std_name == "longitude":
+                axis = "X"
+            elif name in ("DEPTH", "PRES", "PRESSURE", "HEIGHT", "ALTITUDE") or std_name in (
+                "depth", "sea_water_pressure", "height", "altitude"
+            ):
+                axis = "Z"
+
+        if axis in ("Y", "X", "Z") and axis not in axis_observed:
+            axis_observed[axis] = {
+                "min": obs_min,
+                "max": obs_max,
+                "units": units,
+                "var_name": var.get("name"),
+            }
+
+    specs = (
+        ("Y", "geospatial_lat_min", "geospatial_lat_max", "latitude", "°", 5.0),
+        ("X", "geospatial_lon_min", "geospatial_lon_max", "longitude", "°", 5.0),
+        ("Z", "geospatial_vertical_min", "geospatial_vertical_max", "vertical coordinate", " m", None),
+    )
+
+    out: list[Problem] = []
+    tol = 1e-4
+
+    for axis, min_field, max_field, label, default_unit_str, default_pad in specs:
+        obs = axis_observed.get(axis)
+        if not obs:
+            continue
+
+        obs_min, obs_max = obs["min"], obs["max"]
+        if axis == "Z":
+            u = obs["units"]
+            if u in ("dbar", "decibar", "decibars"):
+                max_pad, unit_str = 500.0, " dbar"
+            elif u in ("bar", "bars"):
+                max_pad, unit_str = 50.0, " bar"
+            elif u in ("pa", "pascal", "pascals"):
+                max_pad, unit_str = 5_000_000.0, " Pa"
+            else:
+                max_pad, unit_str = 500.0, default_unit_str
+        else:
+            max_pad, unit_str = default_pad, default_unit_str
+
+        rep_min, raw_min, min_extra = _get_bound(min_field)
+        if rep_min is not None:
+            if obs_min < rep_min - tol:
+                out.append(Problem(
+                    scope=GLOBAL,
+                    field=min_field,
+                    severity=WARNING,
+                    message=(
+                        f"The lowest observed {label} is {obs_min:g}, "
+                        f"which is less than {raw_min}."
+                    ),
+                    invalid_value=raw_min,
+                    field_part="value" if min_extra else None,
+                ))
+            elif (obs_min - rep_min) > max_pad:
+                out.append(Problem(
+                    scope=GLOBAL,
+                    field=min_field,
+                    severity=WARNING,
+                    message=(
+                        f"The lowest observed {label} is {obs_min:g}, which is more than "
+                        f"{max_pad:g}{unit_str} above {raw_min}."
+                    ),
+                    invalid_value=raw_min,
+                    field_part="value" if min_extra else None,
+                ))
+
+        rep_max, raw_max, max_extra = _get_bound(max_field)
+        if rep_max is not None:
+            if obs_max > rep_max + tol:
+                out.append(Problem(
+                    scope=GLOBAL,
+                    field=max_field,
+                    severity=WARNING,
+                    message=(
+                        f"The highest observed {label} is {obs_max:g}, "
+                        f"which is greater than {raw_max}."
+                    ),
+                    invalid_value=raw_max,
+                    field_part="value" if max_extra else None,
+                ))
+            elif (rep_max - obs_max) > max_pad:
+                out.append(Problem(
+                    scope=GLOBAL,
+                    field=max_field,
+                    severity=WARNING,
+                    message=(
+                        f"The highest observed {label} is {obs_max:g}, which is more than "
+                        f"{max_pad:g}{unit_str} below {raw_max}."
+                    ),
+                    invalid_value=raw_max,
+                    field_part="value" if max_extra else None,
+                ))
+
+    return out
+        
 def _parse_iso8601_utc(val: Any) -> Optional[datetime]:
     """Return a timezone-aware UTC datetime if val matches strict YYYY-MM-DDThh:mm:ssZ, else None."""
     if isinstance(val, bytes):
@@ -854,6 +1019,10 @@ def validate_metadata(current: dict, original: dict = None,
     for p in _cross_field_problems(globals_clean, allow_equal_bounds):
         add(p)
 
+    # Compare reported geospatial min/max against observed coordinate array bounds
+    for p in _geospatial_observed_bounds_problems(globals_clean, current.get("variables")):
+        add(p)
+
     #Check whether datetime fields are in ISO 8601 format
     for p in _extra_datetime_problems(globals_clean):
         add(p)
@@ -871,6 +1040,10 @@ def validate_metadata(current: dict, original: dict = None,
     for p in _thredds_site_code_problems(globals_clean):
         add(p)
     for p in _processing_level_problems(
+        globals_clean.get("extra_global_attrs"), GLOBAL
+    ):
+        add(p)
+    for p in _qc_procedure_problems(
         globals_clean.get("extra_global_attrs"), GLOBAL
     ):
         add(p)
@@ -904,6 +1077,8 @@ def validate_metadata(current: dict, original: dict = None,
     ):
         add(p)
     for p in _flag_data_values_problems(variables):
+        add(p)
+    for p in _qc_indicator_vs_array_problems(variables):
         add(p)
     for p in _ancillary_variable_problems(variables):
         add(p)
@@ -962,6 +1137,8 @@ def _validate_variable(var: dict) -> list:
     problems.extend(_dm_indicator_problems(name, cleaned_var))
     problems.extend(_data_variable_name_problems(name, cleaned_var))
     problems.extend(_numeric_attr_problems(cleaned_var))
+    problems.extend(_processing_level_problems(cleaned_var.get("extra_attrs"), VARIABLE, name))
+    problems.extend(_qc_procedure_problems(cleaned_var.get("extra_attrs"), VARIABLE, name))
     problems.extend(_attribute_name_problems(cleaned_var.get("extra_attrs"), VARIABLE, name, var_type=var_type))
     problems.extend(_temperature_units_metadata_problems(name, cleaned_var))
 
@@ -1606,32 +1783,33 @@ def _global_vocabulary_problems(g: dict) -> list[Problem]:
     problems: list[Problem] = []
     for field, canonical, raw_val, is_extra in candidates:
         val = raw_val.decode(errors="replace") if isinstance(raw_val, bytes) else raw_val
-        if val is None or (isinstance(val, str) and not val.strip()):
+        is_blank = val is None or (isinstance(val, str) and not val.strip())
+        if is_blank and not (canonical == "Conventions" and (is_extra or raw_val is not None)):
             continue
         val = val.strip() if isinstance(val, str) else val
 
         if canonical in _GLOBAL_VOCAB_MAP:
+            if canonical == "processing_level":
+                continue
             valid_options, case_insensitive = _GLOBAL_VOCAB_MAP[canonical]
-            if isinstance(val, str):
-                matched = (
-                    val.lower() in {opt.lower() for opt in valid_options}
-                    if case_insensitive
-                    else val in valid_options
-                )
-                if matched:
-                    continue
-            problems.append(Problem(
-                scope=GLOBAL,
-                field=field,
-                severity=WARNING,
-                message=(
-                    f"{canonical} should be one of: "
-                    f"{', '.join(repr(opt) for opt in valid_options)} (OceanSITES §2.2)."
-                ),
-                invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
-                valid_options=list(valid_options),
-                field_part="value" if is_extra else None,
-            ))
+            is_match = isinstance(val, str) and (
+                val.casefold() in {opt.casefold() for opt in valid_options}
+                if case_insensitive
+                else val in valid_options
+            )
+            if not is_match:
+                problems.append(Problem(
+                    scope=GLOBAL,
+                    field=field,
+                    severity=WARNING,
+                    message=(
+                        f"{canonical} should be one of: "
+                        f"{', '.join(repr(opt) for opt in valid_options)} (OceanSITES §2.2)."
+                    ),
+                    invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                    valid_options=list(valid_options),
+                    field_part="value" if is_extra else None,
+                ))
         elif canonical == "Conventions":
             conv = val if isinstance(val, str) else ""
             missing = [
@@ -1641,14 +1819,14 @@ def _global_vocabulary_problems(g: dict) -> list[Problem]:
                 )
                 if not regex.search(conv)
             ]
+            extra = 'also ' if len(missing)==1 else ''
             if missing:
                 problems.append(Problem(
                     scope=GLOBAL,
                     field=field,
                     severity=WARNING,
                     message=(
-                        f"Conventions should include {' and '.join(missing)} "
-                        "(e.g. 'CF-1.6, OceanSITES-1.4'; OceanSITES §2.2)."
+                        f"Conventions {extra} should include {' and '.join(missing)}."
                     ),
                     invalid_value=conv or (val if isinstance(val, (int, float, bool)) else None),
                     field_part="value" if is_extra else None,
@@ -2122,7 +2300,7 @@ def _filename_problems(global_attrs: dict, raw_filename: Any) -> list[Problem]:
     
 def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
     extra_attrs = var.get("extra_attrs")
-    if not isinstance(extra_attrs, dict):  # remove: or "QC_indicator" not in extra_attrs
+    if not isinstance(extra_attrs, dict):
         return []
 
     problems = []
@@ -2137,14 +2315,31 @@ def _qc_indicator_problems(name: str, var: dict) -> list[Problem]:
         if isinstance(value, str) and value.casefold() in {v.casefold() for v in _QC_INDICATOR_VALUES}:
             continue
 
+        val_str = str(value).strip()
+        mapped = _LEGACY_QC_INDICATOR_MAP.get(val_str)
+        if mapped:
+            code_prefix = f"Legacy code {val_str} translates to '{mapped}'.\n\n"
+            ordered_options = [mapped] + [v for v in _QC_INDICATOR_VALUES if v != mapped]
+        elif val_str == "5":
+            code_prefix = (
+                "Legacy v1.2 code 5 ('Value changed') was retired in OceanSITES v1.3.\n\n"
+            )
+            ordered_options = list(_QC_INDICATOR_VALUES)
+        else:
+            code_prefix = ""
+            ordered_options = list(_QC_INDICATOR_VALUES)
+
         problems.append(Problem(
             scope=VARIABLE,
             var_name=name,
             field=field,
             severity=WARNING,
-            message=f"QC_indicator should be one of: {', '.join(_QC_INDICATOR_VALUES)}.",
+            message=(
+                f"{code_prefix}"
+                f"QC_indicator should be one of: {', '.join(_QC_INDICATOR_VALUES)}."
+            ),
             invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
-            valid_options=list(_QC_INDICATOR_VALUES),
+            valid_options=ordered_options,
             field_part="value",
         ))
     return problems
@@ -2283,6 +2478,21 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
                 valid_options=[expected_ind],
                 field_part="value",
             ))
+        elif p_ind == "M" and len(valid) == 1:
+            only_mode = next(iter(valid))
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=p_name,
+                field=p_key,
+                severity=WARNING,
+                message=(
+                    f"'{dm_name}' contains only '{only_mode}' sample values (not mixed), "
+                    f"so '{p_name}:{p_key}' should be '{only_mode}' instead of 'M' (OceanSITES Ref Table 4)."
+                ),
+                invalid_value=p_ind,
+                valid_options=[only_mode],
+                field_part="value",
+            ))
 
     # 3. Aggregate check for global data_mode across all variables
     if gdm in sample_modes and ((agg_modes - {gdm}) or has_m_indicator):
@@ -2327,6 +2537,87 @@ def _data_mode_problems(global_attrs: dict, variables: list[dict]) -> list[Probl
                     "so global data_mode should not be 'M' (OceanSITES Ref Table 4)."
                 ),
                 invalid_value=gdm,
+            ))
+
+    return problems
+
+
+_QC_FLAG_TO_INDICATOR = dict(zip(_QC_FLAG_VALUES, _QC_INDICATOR_VALUES))
+
+
+def _qc_indicator_vs_array_problems(variables: list[dict]) -> list[Problem]:
+    """OceanSITES §2.5 / Table 2 cross-check between <PARAM>:QC_indicator and <PARAM>_QC."""
+    problems: list[Problem] = []
+    qc_vars = {
+        name: v for v in (variables or [])
+        if isinstance(v, dict) and (name := (v.get("name") or "").strip())
+        and (v.get("var_type") == "qc" or (name.upper().endswith("_QC") and len(name) > 3))
+    }
+    if not qc_vars:
+        return problems
+
+    indicators: dict[str, tuple[str, str, str]] = {}
+    valid_cf = {v.casefold(): v for v in _QC_INDICATOR_VALUES}
+    for var in variables or []:
+        if not isinstance(var, dict) or not (name := (var.get("name") or "").strip()):
+            continue
+        extra = var.get("extra_attrs")
+        if not isinstance(extra, dict):
+            continue
+        for key, raw in extra.items():
+            if _resolve_canonical_attr(key, VARIABLE) != "QC_indicator":
+                continue
+            val = (raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw or "")).strip()
+            if val.casefold() in valid_cf:
+                indicators[name.casefold()] = (name, key, valid_cf[val.casefold()])
+
+    for qc_name, qc_var in qc_vars.items():
+        if not qc_name.upper().endswith("_QC"):
+            continue
+        parent_cf = qc_name[:-3].casefold()
+        if parent_cf not in indicators:
+            continue
+        p_name, p_key, p_ind = indicators[parent_cf]
+
+        raw_obs = qc_var.get("observed_values")
+        obs = raw_obs if isinstance(raw_obs, (list, tuple, set)) else ([raw_obs] if raw_obs is not None else [])
+        fill = _parse_flag_values(qc_var.get("_FillValue") or (qc_var.get("extra_attrs") or {}).get("_FillValue"))
+        samples = _parse_flag_values(obs) - fill
+        valid_flags = sorted(samples & set(_QC_FLAG_VALUES))
+        if not valid_flags:
+            continue
+
+        if len(valid_flags) == 1:
+            only_flag = valid_flags[0]
+            expected_ind = _QC_FLAG_TO_INDICATOR[only_flag]
+            if p_ind.casefold() != expected_ind.casefold():
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=p_name,
+                    field=p_key,
+                    severity=WARNING,
+                    message=(
+                        f"'{qc_name}' contains only QC flag {only_flag} ('{expected_ind}'), "
+                        f"so '{p_name}:{p_key}' should be '{expected_ind}' instead of '{p_ind}' (OceanSITES §2.5)."
+                    ),
+                    invalid_value=p_ind,
+                    valid_options=[expected_ind],
+                    field_part="value",
+                ))
+        elif p_ind.casefold() != "unknown":
+            flags_str = ", ".join(valid_flags)
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=p_name,
+                field=p_key,
+                severity=WARNING,
+                message=(
+                    f"'{qc_name}' contains multiple QC flags ({flags_str}), so '{p_name}:{p_key}' "
+                    f"should be omitted when per-sample flags vary (OceanSITES §2.5)."
+                ),
+                invalid_value=p_ind,
+                valid_options=["unknown"],
+                field_part="value",
             ))
 
     return problems
@@ -2466,14 +2757,14 @@ def _fill_value_data_mismatch_problems(
                 if in_observed:
                     msg = (
                         f"Adding _FillValue = {curr_fill} updates the metadata header only—"
-                        f"raw array values are not modified, and {curr_fill} already appears "
+                        f"raw array values are not modified. {curr_fill} already appears "
                         f"in this variable's data array. Tools with auto-masking enabled will "
                         f"treat those existing {curr_fill} values as missing data."
                     )
                 else:
                     msg = (
                         f"Adding _FillValue = {curr_fill} updates the metadata header only—"
-                        f"raw array values are not modified, and tools with auto-masking enabled "
+                        f"raw array values are not modified. Tools with auto-masking enabled "
                         f"will treat any values matching {curr_fill} as missing data."
                     )
                 problems.append(
@@ -3186,8 +3477,8 @@ def _attribute_name_problems(
                 field_part="key",
                 severity=ERROR,
                 message=(
-                    f"Attribute name violates CF §2.3: names should start with a "
-                    f"letter and contain only letters, digits, and underscores{hint}."
+                    f"Names should start with a "
+                    f"letter and contain only letters, digits, and underscores{hint}. CF §2.3."
                 ),
                 invalid_value=attr_name,
             ))
@@ -3764,31 +4055,104 @@ def _cell_methods_problems(variables: list[dict]) -> list[Problem]:
 def _processing_level_problems(
     extra_attrs: Any, scope: str, var_name: Optional[str] = None
 ) -> list[Problem]:
-    if not isinstance(extra_attrs, dict) or "processing_level" not in extra_attrs:
+    if not isinstance(extra_attrs, dict):
         return []
 
-    value = extra_attrs["processing_level"]
+    matched_key = next(
+        (k for k in extra_attrs if k.strip().casefold() == "processing_level"),
+        None,
+    )
+    if matched_key is None:
+        return []
+
+    value = extra_attrs[matched_key]
     if isinstance(value, bytes):
         value = value.decode(errors="replace")
     if isinstance(value, str):
         value = value.strip()
+        if value == "":
+            return []
         if value.casefold() in {v.casefold() for v in _PROCESSING_LEVEL_VALUES}:
             return []
+        if _OTHER_QC_PROCESS_PREFIX_RE.match(value):
+            return []
+
+    val_str = str(value).strip() if value is not None else ""
+    mapped = _LEGACY_QC_PROCEDURE_MAP.get(val_str)
+    code_prefix = (
+        f"Legacy code {val_str} translates to '{mapped}'.\n\n"
+        if mapped
+        else ""
+    )
+    ordered_options = (
+        [mapped] + [v for v in _PROCESSING_LEVEL_VALUES if v != mapped]
+        if mapped in _PROCESSING_LEVEL_VALUES
+        else list(_PROCESSING_LEVEL_VALUES)
+    )
 
     return [Problem(
         scope=scope,
         var_name=var_name,
-        field="processing_level",
+        field=matched_key,
         severity=WARNING,
         message=(
-            "processing_level must be one of: "
+            f"{code_prefix}"
+            "Standardized processing_level should be one of: "
             f"{'; '.join(_PROCESSING_LEVEL_VALUES)}."
+            "\n\nFor custom QC descriptions, start with "
+            "'Other QC process applied: ...' and/or move notes to 'history' or 'comment'"
         ),
         invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
-        valid_options=list(_PROCESSING_LEVEL_VALUES),
+        valid_options=ordered_options,
         field_part="value",
     )]
 
+def _qc_procedure_problems(
+    extra_attrs: Any, scope: str, var_name: Optional[str] = None
+) -> list[Problem]:
+    """Warn when legacy OceanSITES v1.2 QC_procedure is present and suggest processing_level."""
+    if not isinstance(extra_attrs, dict):
+        return []
+
+    problems: list[Problem] = []
+    for attr_name, raw_val in extra_attrs.items():
+        if attr_name.strip().casefold() != "qc_procedure":
+            continue
+
+        val = raw_val.decode(errors="replace") if isinstance(raw_val, bytes) else raw_val
+        val_str = str(val).strip() if val is not None else ""
+
+        problems.append(Problem(
+            scope=scope,
+            var_name=var_name,
+            field=attr_name,
+            severity=WARNING,
+            message=(
+                f"Consider renaming the '{attr_name}' attribute to 'processing_level'. "
+                "QC_procedure was replaced by processing_level in OceanSITES v1.3."
+            ),
+            invalid_value=attr_name,
+            field_part="key",
+        ))
+
+        mapped = _LEGACY_QC_PROCEDURE_MAP.get(val_str)
+        if mapped:
+            problems.append(Problem(
+                scope=scope,
+                var_name=var_name,
+                field=attr_name,
+                severity=WARNING,
+                message=(
+                    f"Legacy QC_procedure code {val_str} translates to '{mapped}' "
+                    "under the updated processing_level key."
+                ),
+                invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                valid_options=[mapped] if mapped in _PROCESSING_LEVEL_VALUES else None,
+                field_part="value",
+            ))
+
+    return problems
+    
 def _seavox_collection_url(collection_id: str) -> str:
     return (
         "https://vocab.nerc.ac.uk/collection/"
@@ -4347,22 +4711,33 @@ def _data_variable_name_problems(name: str, var: dict) -> list[Problem]:
     
     # Check if the parameter code matches the expected long_name / standard_name
     expected_active = _OCEANSITES_PARAMETER_MAP.get(param_code)
-    if expected_active and active_name and active_name != expected_active:
-        field = "standard_name" if standard_name else "long_name"
-        problems.append(Problem(
-            scope=VARIABLE,
-            var_name=name,
-            field=field,
-            severity=WARNING,
-            message=f"Parameter '{param_code}' typically uses the name '{expected_active}'.",
-            valid_options=[expected_active]
-        ))
+    if expected_active and active_name:
+        if cf_names and expected_active not in cf_names:
+            if long_name and long_name != expected_active:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="long_name",
+                    severity=WARNING,
+                    message=f"Parameter '{param_code}' typically uses the long_name '{expected_active}'.",
+                    valid_options=[expected_active]
+                ))
+        elif active_name != expected_active:
+            field = "standard_name" if (cf_names or standard_name) else "long_name"
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field=field,
+                severity=WARNING,
+                message=f"Parameter '{param_code}' typically uses the {field} '{expected_active}'.",
+                valid_options=[expected_active]
+            ))
 
     # Check if the provided name expects a different parameter code
     if active_name in _OCEANSITES_REVERSE_MAP:
         expected_params = _OCEANSITES_REVERSE_MAP[active_name]
         if param_code not in expected_params:
-            field = "standard_name" if standard_name else "long_name"
+            field = "standard_name" if standard_name == active_name else "long_name"
             problems.append(Problem(
                 scope=VARIABLE,
                 var_name=name,
