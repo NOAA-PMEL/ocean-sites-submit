@@ -148,6 +148,12 @@ class NetcdfMetadataPatcher:
             has_orig = "_FillValue" in src_var.ncattrs()
             orig_fill = src_var.getncattr("_FillValue") if has_orig else None
 
+            raw_target = self._find_raw_fill_value(var_entry)
+            if has_orig and raw_target is not None:
+                orig_scalar = orig_fill.item() if isinstance(orig_fill, np.generic) else orig_fill
+                if str(raw_target).strip() == str(orig_scalar).strip():
+                    continue
+
             has_target, target_fill, explicitly_present = (
                 self._extract_target_fill_value(var_entry, nc_dtype, var_name)
             )
@@ -225,12 +231,27 @@ class NetcdfMetadataPatcher:
                     if filters.get("fletcher32"):
                         create_kwargs["fletcher32"] = True
 
-                dst_var = dst_ds.createVariable(
-                    var_name,
-                    src_var.datatype,
-                    src_var.dimensions,
-                    **create_kwargs,
-                )
+                legacy_untyped_fill = None
+                try:
+                    dst_var = dst_ds.createVariable(
+                        var_name,
+                        src_var.datatype,
+                        src_var.dimensions,
+                        **create_kwargs,
+                    )
+                except (TypeError, ValueError):
+                    if var_name in fill_changes or create_kwargs.get("fill_value") is None:
+                        raise
+                    legacy_untyped_fill = create_kwargs.pop("fill_value")
+                    dst_var = dst_ds.createVariable(
+                        var_name,
+                        src_var.datatype,
+                        src_var.dimensions,
+                        **create_kwargs,
+                    )
+
+                if legacy_untyped_fill is not None:
+                    dst_var.setncattr("_FillValue", legacy_untyped_fill)
 
                 for attr_name in src_var.ncattrs():
                     if self._is_fill_value_key(attr_name):
@@ -261,6 +282,14 @@ class NetcdfMetadataPatcher:
         if nc_var.datatype is str:
             return np.dtype("O")
         return np.dtype(nc_var.dtype)
+
+    def _find_raw_fill_value(self, var_entry: dict[str, Any]) -> Any:
+        extra = dict(var_entry.get("extra_attrs") or {})
+        merged = {**var_entry, **extra}
+        for key, raw_val in merged.items():
+            if self._is_fill_value_key(key) and not self._is_empty(raw_val):
+                return raw_val
+        return None
 
     def _extract_target_fill_value(
         self, var_entry: dict[str, Any], nc_dtype: np.dtype, var_name: str
@@ -455,8 +484,11 @@ class NetcdfMetadataPatcher:
 
         if key in self.SCALAR_NUMERIC_ATTRS or self._MISSING_VALUE_RE.match(key):
             out_key = "missing_value" if self._MISSING_VALUE_RE.match(key) else key
-            cast_val = self._cast_scalar_to_dtype(value, nc_dtype, key, var_name)
-            return (out_key, cast_val)
+            try:
+                cast_val = self._cast_scalar_to_dtype(value, nc_dtype, key, var_name)
+                return (out_key, cast_val)
+            except ValueError:
+                return (out_key, str(value))
 
         if key == "flag_values":
             try:
