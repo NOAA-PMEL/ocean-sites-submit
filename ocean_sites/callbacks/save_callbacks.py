@@ -420,6 +420,7 @@ def register_callbacks(app):
         Output('metadata-validation-mode', 'data', allow_duplicate=True),
         Output('submissions', 'rowData', allow_duplicate=True),
         Input('btn-save-metadata', 'n_clicks'),
+        Input('btn-save-close-metadata', 'n_clicks'),
         State('current-submission', 'data'),
         State('nc-site-code', 'value'), # GLOBAL ATTRIBUTES START
         State('nc-platform-code', 'value'),
@@ -471,7 +472,7 @@ def register_callbacks(app):
         prevent_initial_call=True
     )
     def save_metadata(
-        n_clicks, submission_id,
+        n_clicks, n_clicks_close, submission_id,
         site_code, platform_code, data_mode,
         data_type, format_version, update_interval,
         date_created, lat_min, lat_max, lon_min, lon_max,
@@ -590,26 +591,72 @@ def register_callbacks(app):
                 submission_id,
             )
             
+        def _dismissible_banner(text: str, button_id: str, *, is_warning: bool = False) -> html.Div:
+            accent = '#f7b44f' if is_warning else '#38d9a9'
+            bg = 'rgba(247, 180, 79, 0.1)' if is_warning else 'rgba(56, 217, 169, 0.1)'
+            border = '1px solid rgba(247, 180, 79, 0.3)' if is_warning else '1px solid rgba(56, 217, 169, 0.3)'
+            return html.Div(
+                [
+                    html.Span(text, style={'lineHeight': '1.2'}),
+                    html.Button(
+                        '×',
+                        id=button_id,
+                        n_clicks=0,
+                        title='Dismiss',
+                        style={
+                            'background': 'transparent',
+                            'border': 'none',
+                            'color': accent,
+                            'fontSize': '16px',
+                            'lineHeight': '1',
+                            'cursor': 'pointer',
+                            'padding': '0 2px',
+                            'marginLeft': '12px',
+                        },
+                    ),
+                ],
+                style={
+                    'display': 'flex',
+                    'alignItems': 'center',
+                    'justifyContent': 'space-between',
+                    'backgroundColor': bg,
+                    'border': border,
+                    'borderRadius': '4px',
+                    'color': accent,
+                    'padding': '5px 12px',
+                    'fontSize': '12.5px',
+                    'marginBottom': '8px',
+                },
+            )
+
         errors = [p for p in problems if p['severity'] == 'error']
+        warnings = [p for p in problems if p['severity'] == 'warning']
+        close_after_save = (ctx.triggered_id == 'btn-save-close-metadata')
 
         validation_mode = {'loud_for': submission_id}
 
-        if errors:
+        if not close_after_save:
+            if errors:
+                msg = (
+                    f"Saved as draft. {len(errors)} thing{'s' if len(errors) != 1 else ''} "
+                    f"still need fixing before this can be submitted."
+                )
+                modal_banner = _dismissible_banner(msg, 'btn-dismiss-modal-save-status', is_warning=True)
+            else:
+                warn_suffix = (
+                    f" ({len(warnings)} warning{'s' if len(warnings) != 1 else ''} remaining)"
+                    if warnings
+                    else ""
+                )
+                modal_banner = _dismissible_banner(
+                    f"✅ Metadata saved{warn_suffix}.",
+                    'btn-dismiss-modal-save-status',
+                    is_warning=False,
+                )
+
             return (
                 no_update,
-                html.Div(
-                    f"Saved as draft. {len(errors)} thing{'s' if len(errors) != 1 else ''} "
-                    f"still need fixing before this can be submitted.",
-                    style={
-                        'backgroundColor': 'rgba(247,180,79,0.1)',
-                        'border': '1px solid rgba(247,180,79,0.3)',
-                        'borderRadius': '4px',
-                        'color': '#f7b44f',
-                        'padding': '10px 14px',
-                        'fontSize': '13px',
-                        'marginBottom': '10px',
-                    },
-                ),
+                modal_banner,
                 no_update,
                 no_update,
                 no_update,
@@ -618,19 +665,22 @@ def register_callbacks(app):
                 grid_rows,
             )
 
-        return (
-            html.Div(
+        if errors:
+            top_banner = _dismissible_banner(
+                f"Saved as draft. {len(errors)} thing{'s' if len(errors) != 1 else ''} "
+                f"still need fixing before this can be submitted.",
+                'btn-dismiss-notification',
+                is_warning=True,
+            )
+        else:
+            top_banner = _dismissible_banner(
                 '✅ Metadata successfully saved.',
-                style={
-                    'backgroundColor': 'rgba(56, 217, 169, 0.1)',
-                    'border': '1px solid rgba(56, 217, 169, 0.3)',
-                    'borderRadius': '4px',
-                    'color': '#38d9a9',
-                    'padding': '10px 14px',
-                    'fontSize': '13px',
-                    'marginBottom': '10px',
-                },
-            ),
+                'btn-dismiss-notification',
+                is_warning=False,
+            )
+
+        return (
+            top_banner,
             [],
             {'display': 'none'},
             _PANEL_CLOSED,
@@ -641,8 +691,27 @@ def register_callbacks(app):
         )
 
     @app.callback(
-        Output('edited-parsed-data-store', 'data', allow_duplicate=True),
+        Output('notifications', 'children', allow_duplicate=True),
+        Input('btn-dismiss-notification', 'n_clicks'),
+        prevent_initial_call=True,
+    )
+    def dismiss_notification(n_clicks):
+        if not n_clicks:
+            raise PreventUpdate
+        return None
 
+    @app.callback(
+        Output('metadata-save-status', 'children', allow_duplicate=True),
+        Input('btn-dismiss-modal-save-status', 'n_clicks'),
+        prevent_initial_call=True,
+    )
+    def dismiss_modal_save_status(n_clicks):
+        if not n_clicks:
+            raise PreventUpdate
+        return []
+
+    @app.callback(
+        Output('edited-parsed-data-store', 'data', allow_duplicate=True),
         Input('nc-site-code', 'value'), # GLOBAL ATTRIBUTES START
         Input('nc-platform-code', 'value'),
         Input('nc-data-mode', 'value'),
@@ -820,15 +889,18 @@ def register_callbacks(app):
         return problems
 
     @app.callback(
-    Output('metadata-validation-mode', 'data'),
-    Input('btn-save-metadata', 'n_clicks'),
-    Input('metadata-load-signal-store', 'data'),
-    Input('newly-uploaded-data-file', 'data'), # <-- Upgraded to an Input
-    State('current-submission', 'data'),
-    State('metadata-validation-mode', 'data'), # <-- Added State to track active session flags
-    prevent_initial_call=True
-)
-    def set_validation_mode(save_clicks, load_signal, newly_uploaded, submission_id, current_mode):
+        Output('metadata-validation-mode', 'data'),
+        Input('btn-save-metadata', 'n_clicks'),
+        Input('btn-save-close-metadata', 'n_clicks'),
+        Input('metadata-load-signal-store', 'data'),
+        Input('newly-uploaded-data-file', 'data'),
+        State('current-submission', 'data'),
+        State('metadata-validation-mode', 'data'),
+        prevent_initial_call=True,
+    )
+    def set_validation_mode(
+        save_clicks, save_close_clicks, load_signal, newly_uploaded, submission_id, current_mode
+    ):
         """
         This callback is a bit complicated and its because we wanted the metadata-validation-mode to
         be quiet after initial parsing, but then turn load after saving. We wanted the loudness to persist 
@@ -850,7 +922,7 @@ def register_callbacks(app):
             return current_mode
 
         # 2. The user explicitly clicked Save
-        if trigger == 'btn-save-metadata':
+        if trigger in ('btn-save-metadata', 'btn-save-close-metadata'):
             # Flag this submission as loud, and remove the quiet flag
             current_mode['loud_for'] = submission_id
             if current_mode.get('quiet_for') == submission_id:

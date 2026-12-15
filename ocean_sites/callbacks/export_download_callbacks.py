@@ -74,11 +74,12 @@ def register_callbacks(app) -> None:
         Output("ocean-sites-export-poll-interval", "disabled"),
         Output("ocean-sites-export-poll-interval", "n_intervals"),
         Input("btn-save-metadata", "n_clicks"),
+        Input("btn-save-close-metadata", "n_clicks"),
         Input("newly-uploaded-data-file", "data"),
         State("current-submission", "data"),
         prevent_initial_call=True,
     )
-    def start_export_polling(save_clicks, newly_uploaded, submission_id):
+    def start_export_polling(save_clicks, save_close_clicks, newly_uploaded, submission_id):
         if not submission_id:
             raise PreventUpdate
 
