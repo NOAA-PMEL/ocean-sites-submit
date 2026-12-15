@@ -712,6 +712,8 @@ def register_callbacks(app):
 
     @app.callback(
         Output('edited-parsed-data-store', 'data', allow_duplicate=True),
+        Output('metadata-diff-store', 'data', allow_duplicate=True),
+        Output('metadata-problems-store', 'data', allow_duplicate=True),
         Input('nc-site-code', 'value'), # GLOBAL ATTRIBUTES START
         Input('nc-platform-code', 'value'),
         Input('nc-data-mode', 'value'),
@@ -759,6 +761,7 @@ def register_callbacks(app):
         State({'type': 'nc-var-extra-attr-value', 'index': ALL, 'attr_uid': ALL}, 'id'),
 
         State('edited-parsed-data-store', 'data'),
+        State('original-parsed-data-store', 'data'),
         State({'type': 'nc-var-extra-store', 'index': ALL}, 'id'),
         State('current-submission', 'data'),
         prevent_initial_call=True
@@ -777,12 +780,11 @@ def register_callbacks(app):
         standard_name_ids, long_name_ids, units_ids, fill_value_ids, coordinate_ids, axis_ids,
         flag_values_ids, flag_meanings_ids,
         var_extra_attr_key_ids, var_extra_attr_value_ids, current_edited_data,
-        var_extra_store_ids2, submission_id
+        original_data, var_extra_store_ids2, submission_id
     ):
         """
-        Mirrors live filed values into edited-parsed-data-store on every debounced
-        edit, so metadata-diff-store (and therefore the changes bar) refelcts typing
-        immediate instead of only after a Save + reload round trip.
+        Mirrors live field values into edited-parsed-data-store and computes
+        diff + validation problems in a single server round-trip.
         """
         if current_edited_data is None:
             raise PreventUpdate
@@ -836,7 +838,7 @@ def register_callbacks(app):
             var_extra_stores=var_extra_stores
         )
 
-        return {
+        next_edited_data = {
             **current_edited_data,
             "global_attributes": global_attributes,
             "variables": variables,
@@ -844,19 +846,37 @@ def register_callbacks(app):
                 extra_attr_key_ids, extra_attr_key_values, extra_attrs_store
             ),
         }
-        
+
+        has_matching_orig = (
+            isinstance(original_data, dict)
+            and original_data.get("_submission_id") == submission_id
+        )
+        next_diff = (
+            build_metadata_diff(original_data, next_edited_data)
+            if has_matching_orig
+            else no_update
+        )
+        next_problems = validate_metadata(
+            next_edited_data,
+            original_data if has_matching_orig else None,
+            global_extra_keys=next_edited_data.get("_global_extra_keys"),
+        )
+        for p in next_problems:
+            p['_submission_id'] = submission_id
+
+        return next_edited_data, next_diff, next_problems
+
     @app.callback(
-    Output('metadata-diff-store', 'data'),
-    Input('original-parsed-data-store', 'data'),
-    Input('edited-parsed-data-store', 'data'),
-    prevent_initial_call=True
-    ) 
+        Output('metadata-diff-store', 'data'),
+        Input('original-parsed-data-store', 'data'),
+        State('edited-parsed-data-store', 'data'),
+        prevent_initial_call=True
+    )
     def compute_metadata_diff(original, current):
         """
-        Recomputes the full diff (global attrs + variables + enum issues) any time
-        either the baseline (original-parsed-data-store) or the live/edited state
-        (edited-parsed-data-store) changes -- i.e. on upload, on reload, and on
-        every field edit once those inputs feed this store live
+        Recomputes the full diff when the baseline (original-parsed-data-store)
+        loads or resets (e.g. on upload, DB reload, or carryover). Live field
+        edits compute diff directly inside sync_edited_store in one hop.
         """
         if not original or not current:
             return None
@@ -866,11 +886,11 @@ def register_callbacks(app):
         return build_metadata_diff(original, current)
 
     @app.callback(
-    Output('metadata-problems-store', 'data'),
-    Input('original-parsed-data-store', 'data'),
-    Input('edited-parsed-data-store', 'data'),
-    prevent_initial_call=True
-    ) 
+        Output('metadata-problems-store', 'data'),
+        Input('original-parsed-data-store', 'data'),
+        State('edited-parsed-data-store', 'data'),
+        prevent_initial_call=True
+    )
     def compute_metadata_problems(original, current):
         if not current:
             return []
@@ -883,7 +903,11 @@ def register_callbacks(app):
         ):
             raise PreventUpdate
 
-        problems = validate_metadata(current, original,global_extra_keys=current.get("_global_extra_keys"),)
+        problems = validate_metadata(
+            current,
+            original,
+            global_extra_keys=current.get("_global_extra_keys"),
+        )
         for p in problems:
             p['_submission_id'] = sub_id
         return problems
