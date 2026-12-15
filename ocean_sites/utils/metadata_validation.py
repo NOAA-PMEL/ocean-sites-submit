@@ -1943,21 +1943,36 @@ def _global_vocabulary_problems(g: dict) -> list[Problem]:
                 ))
         elif canonical == "Conventions":
             conv = val if isinstance(val, str) else ""
+            raw_fmt = g.get("format_version")
+            if raw_fmt is None or (isinstance(raw_fmt, str) and not raw_fmt.strip()):
+                raw_fmt = next(
+                    (
+                        v for k, v in extra.items()
+                        if (_resolve_canonical_attr(k, GLOBAL) or k) == "format_version"
+                    ),
+                    None,
+                )
+            if isinstance(raw_fmt, bytes):
+                raw_fmt = raw_fmt.decode(errors="replace")
+            fmt_str = str(raw_fmt).strip() if raw_fmt is not None else ""
+            fmt_str = re.sub(r"^OceanSITES[-_\s]*", "", fmt_str, flags=re.IGNORECASE)
+            os_version = fmt_str if re.fullmatch(r"\d+(?:\.\d+)+", fmt_str) else "1.4"
+
             missing = [
                 label for regex, label in (
                     (_CF_CONVENTION_RE, "'CF-' (e.g. 'CF-1.6')"),
-                    (_OCEANSITES_CONVENTION_RE, "'OceanSITES' (e.g. 'OceanSITES-1.4')"),
+                    (_OCEANSITES_CONVENTION_RE, f"'OceanSITES' (e.g. 'OceanSITES-{os_version}')"),
                 )
                 if not regex.search(conv)
             ]
-            extra = 'also ' if len(missing)==1 else ''
+            extra_word = "also " if len(missing) == 1 else ""
             if missing:
                 problems.append(Problem(
                     scope=GLOBAL,
                     field=field,
                     severity=WARNING,
                     message=(
-                        f"Conventions {extra} should include {' and '.join(missing)}."
+                        f"Conventions {extra_word}should include {' and '.join(missing)}."
                     ),
                     invalid_value=conv or (val if isinstance(val, (int, float, bool)) else None),
                     field_part="value" if is_extra else None,
