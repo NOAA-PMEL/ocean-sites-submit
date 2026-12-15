@@ -238,16 +238,16 @@ _LEGACY_QC_PROCEDURE_MAP = {
 _RETIRED_QC_PROCEDURE_INFO = {
     "0": (
         "No QC performed",
-        "Set QC_indicator to 'unknown' (code 0).",
+        "Consider setting QC_indicator to 'unknown' (code 0).",
     ),
     "3": (
         "Sensor malfunctioning (data possibly useful)",
-        "Set QC_indicator to 'potentially correctable bad data' (code 3) "
+        "Consider setting QC_indicator to 'potentially correctable bad data' (code 3) "
         "(or 'bad data' if unrecoverable) and note details in 'comment'.",
     ),
     "4": (
         "Data missing",
-        "Set QC_indicator to 'missing value' (code 9).",
+        "Consider setting QC_indicator to 'missing value' (code 9).",
     ),
 }
 
@@ -4233,7 +4233,9 @@ def _processing_level_problems(
         )
 
     if mapped:
-        code_prefix = f"Legacy code {val_str} translates to '{mapped}'.\n\n"
+        message = (
+            f"Legacy QC_procedure code {val_str} translates to '{mapped}' in OceanSITES v1.4."
+        )
     elif retired_entry is not None:
         retired_label, qc_hint = retired_entry
         label_desc = (
@@ -4246,15 +4248,19 @@ def _processing_level_problems(
             if not _qc_indicator_already_set(extra_attrs, val_str)
             else ""
         )
-        code_prefix = (
-            f"Legacy QC_procedure {label_desc} was retired in OceanSITES v1.3/v1.4 "
-            f"because QC status belongs on QC_indicator.{hint_text} "
-            "For processing_level, select the variable's actual processing stage, typically "
-            "'Raw instrument data' for uncalibrated sensor output or "
-            "'Instrument data that has been converted to geophysical values' if already in physical units.\n\n"
+        message = (
+            f"{label_desc.capitalize()} is a retired v1.2 QC_procedure value.{hint_text} "
+            "Use a v1.4 processing_level such as 'Raw instrument data', "
+            "'Instrument data that has been converted to geophysical values', "
+            "'Data manually reviewed', or 'Other QC process applied'."
         )
     else:
-        code_prefix = ""
+        message = (
+            "Standardized processing_level should be one of: "
+            f"{'; '.join(_PROCESSING_LEVEL_VALUES)}."
+            "\n\nFor custom QC descriptions, start with "
+            "'Other QC process applied: ...' and/or move notes to 'history' or 'comment'"
+        )
 
     ordered_options = (
         [mapped] + [v for v in _PROCESSING_LEVEL_VALUES if v != mapped]
@@ -4268,11 +4274,7 @@ def _processing_level_problems(
         field=matched_key,
         severity=WARNING,
         message=(
-            f"{code_prefix}"
-            "Standardized processing_level should be one of: "
-            f"{'; '.join(_PROCESSING_LEVEL_VALUES)}."
-            "\n\nFor custom QC descriptions, start with "
-            "'Other QC process applied: ...' and/or move notes to 'history' or 'comment'"
+            message
         ),
         invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
         valid_options=ordered_options,
