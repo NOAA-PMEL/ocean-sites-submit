@@ -228,14 +228,36 @@ _QC_INDICATOR_VALUES = (
 )
 
 _LEGACY_QC_PROCEDURE_MAP = {
-    "0": "No QC performed",
     "1": "Ranges applied, bad data flagged",
     "2": "Data interpolated",
-    "3": "Sensor malfunctioning (data possibly useful)",
-    "4": "Data missing",
     "5": "Data manually reviewed",
     "6": "Data verified against model or other contextual information",
     "7": "Other QC process applied",
+}
+
+_RETIRED_QC_PROCEDURE_INFO = {
+    "0": (
+        "No QC performed",
+        "Consider setting QC_indicator to 'unknown' (code 0).",
+    ),
+    "3": (
+        "Sensor malfunctioning (data possibly useful)",
+        "Consider setting QC_indicator to 'potentially correctable bad data' (code 3) "
+        "(or 'bad data' if unrecoverable) and note details in 'comment'.",
+    ),
+    "4": (
+        "Data missing",
+        "Consider setting QC_indicator to 'missing value' (code 9).",
+    ),
+}
+
+_RETIRED_QC_PROCEDURE_TARGET_QC = {
+    "0": ("unknown",),
+    "no qc performed": ("unknown",),
+    "3": ("potentially correctable bad data", "bad data"),
+    "sensor malfunctioning (data possibly useful)": ("potentially correctable bad data", "bad data"),
+    "4": ("missing value",),
+    "data missing": ("missing value",),
 }
 
 _GLOBAL_VOCAB_RULES = (
@@ -621,13 +643,21 @@ def _geospatial_observed_bounds_problems(g: dict, variables: Any) -> list[Proble
             ):
                 axis = "Z"
 
-        if axis in ("Y", "X", "Z") and axis not in axis_observed:
-            axis_observed[axis] = {
-                "min": obs_min,
-                "max": obs_max,
-                "units": units,
-                "var_name": var.get("name"),
-            }
+        if axis in ("Y", "X", "Z"):
+            if axis not in axis_observed:
+                axis_observed[axis] = {
+                    "min": obs_min,
+                    "max": obs_max,
+                    "units": units,
+                    "var_names": [var.get("name")],
+                }
+            else:
+                entry = axis_observed[axis]
+                entry["min"] = min(entry["min"], obs_min)
+                entry["max"] = max(entry["max"], obs_max)
+                if not entry["units"] and units:
+                    entry["units"] = units
+                entry["var_names"].append(var.get("name"))
 
     specs = (
         ("Y", "geospatial_lat_min", "geospatial_lat_max", "latitude", "°", 5.0),
@@ -636,7 +666,6 @@ def _geospatial_observed_bounds_problems(g: dict, variables: Any) -> list[Proble
     )
 
     out: list[Problem] = []
-    tol = 1e-4
 
     for axis, min_field, max_field, label, default_unit_str, default_pad in specs:
         obs = axis_observed.get(axis)
@@ -645,6 +674,7 @@ def _geospatial_observed_bounds_problems(g: dict, variables: Any) -> list[Proble
 
         obs_min, obs_max = obs["min"], obs["max"]
         if axis == "Z":
+            tol = 1.0
             u = obs["units"]
             if u in ("dbar", "decibar", "decibars"):
                 max_pad, unit_str = 500.0, " dbar"
@@ -655,9 +685,14 @@ def _geospatial_observed_bounds_problems(g: dict, variables: Any) -> list[Proble
             else:
                 max_pad, unit_str = 500.0, default_unit_str
         else:
+            tol = 0.01
             max_pad, unit_str = default_pad, default_unit_str
 
         rep_min, raw_min, min_extra = _get_bound(min_field)
+        rep_max, raw_max, max_extra = _get_bound(max_field)
+        if rep_min is not None and rep_max is not None and rep_max < rep_min:
+            continue
+
         if rep_min is not None:
             if obs_min < rep_min - tol:
                 out.append(Problem(
@@ -684,7 +719,6 @@ def _geospatial_observed_bounds_problems(g: dict, variables: Any) -> list[Proble
                     field_part="value" if min_extra else None,
                 ))
 
-        rep_max, raw_max, max_extra = _get_bound(max_field)
         if rep_max is not None:
             if obs_max > rep_max + tol:
                 out.append(Problem(
@@ -1304,22 +1338,119 @@ def _coordinate_axis_problems(name: str, var: dict) -> list[Problem]:
 
     problems = []
 
-    for field, expected in _COORDINATE_VALID_RANGES.get(axis, {}).items():
-        if not attr_is_present(field):
-            continue
-        actual = attr_number(field)
-        if actual is None or actual != expected:
+    if axis in ("Y", "X"):
+        vmin = attr_number("valid_min") if attr_is_present("valid_min") else None
+        vmax = attr_number("valid_max") if attr_is_present("valid_max") else None
+
+        min_limit = -90.0 if axis == "Y" else -180.0
+        max_limit = 90.0 if axis == "Y" else 180.0
+        globe_min = min_limit
+        globe_max = max_limit
+
+        if vmin is not None and vmin < min_limit:
             problems.append(Problem(
                 scope=VARIABLE,
                 var_name=name,
-                field=field,
-                severity=WARNING,
-                message=(
-                    f"{axis} coordinate variables should use "
-                    f"{field}={expected}."
-                ),
-                valid_options=[expected],
+                field="valid_min",
+                severity=ERROR,
+                message=f"{axis} coordinate valid_min={vmin:g} is outside geospatial bounds (>= {min_limit:g}).",
             ))
+        if vmax is not None and vmax > max_limit:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field="valid_max",
+                severity=ERROR,
+                message=f"{axis} coordinate valid_max={vmax:g} exceeds geospatial bounds (<= {max_limit:g}).",
+            ))
+        if axis == "X" and vmin is not None and vmax is not None and (vmax - vmin) > 360.0:
+            problems.append(Problem(
+                scope=VARIABLE,
+                var_name=name,
+                field="valid_max",
+                severity=ERROR,
+                message=f"X coordinate range ({vmin:g} to {vmax:g}) cannot exceed 360 degrees.",
+            ))
+
+        obs = var.get("observed_values") if isinstance(var.get("observed_values"), dict) else {}
+        try:
+            obs_min = float(obs["min"]) if "min" in obs else None
+            obs_max = float(obs["max"]) if "max" in obs else None
+        except (TypeError, ValueError):
+            obs_min = obs_max = None
+        if obs_min is not None and not math.isfinite(obs_min):
+            obs_min = None
+        if obs_max is not None and not math.isfinite(obs_max):
+            obs_max = None
+
+        if vmin is not None and vmax is not None and vmin == vmax:
+            matches_obs = (
+                obs_min is not None
+                and obs_max is not None
+                and abs(obs_min - vmin) <= 0.01
+                and abs(obs_max - vmax) <= 0.01
+            )
+            if not matches_obs:
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field="valid_max",
+                    severity=WARNING,
+                    message=(
+                        f"{axis} coordinate 'valid_min' and 'valid_max' are both set to {vmin:g}, "
+                        f"which collapses the valid range to a single point."
+                    ),
+                ))
+
+        if vmin is None or vmax is None or vmin <= vmax:
+            tol = 0.01
+            max_pad = 30.0
+            if vmin is not None and obs_min is not None:
+                if obs_min < vmin - tol:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="valid_min",
+                        severity=WARNING,
+                        message=(
+                            f"The lowest observed value for {name} is {obs_min:g}, "
+                            f"which is less than valid_min ({vmin:g})."
+                        ),
+                    ))
+                elif vmin != globe_min and (obs_min - vmin) > max_pad:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="valid_min",
+                        severity=WARNING,
+                        message=(
+                            f"The lowest observed value for {name} is {obs_min:g}, which is more than "
+                            f"{max_pad:g}° above valid_min ({vmin:g})."
+                        ),
+                    ))
+            if vmax is not None and obs_max is not None:
+                if obs_max > vmax + tol:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="valid_max",
+                        severity=WARNING,
+                        message=(
+                            f"The highest observed value for {name} is {obs_max:g}, "
+                            f"which is greater than valid_max ({vmax:g})."
+                        ),
+                    ))
+                elif vmax != globe_max and (vmax - obs_max) > max_pad:
+                    problems.append(Problem(
+                        scope=VARIABLE,
+                        var_name=name,
+                        field="valid_max",
+                        severity=WARNING,
+                        message=(
+                            f"The highest observed value for {name} is {obs_max:g}, which is more than "
+                            f"{max_pad:g}° below valid_max ({vmax:g})."
+                        ),
+                    ))
 
     if axis == "Z" or is_time_coord:
         vmin_present = attr_is_present("valid_min")
@@ -4052,6 +4183,17 @@ def _cell_methods_problems(variables: list[dict]) -> list[Problem]:
 
     return problems
 
+def _qc_indicator_already_set(extra_attrs: dict, val_str: str) -> bool:
+    targets = _RETIRED_QC_PROCEDURE_TARGET_QC.get(val_str.casefold())
+    if not targets:
+        return False
+    for k, v in extra_attrs.items():
+        if k.strip().casefold() == "qc_indicator" and v is not None:
+            val = v.decode(errors="replace") if isinstance(v, bytes) else str(v)
+            if val.strip().casefold() in targets:
+                return True
+    return False
+    
 def _processing_level_problems(
     extra_attrs: Any, scope: str, var_name: Optional[str] = None
 ) -> list[Problem]:
@@ -4079,11 +4221,47 @@ def _processing_level_problems(
 
     val_str = str(value).strip() if value is not None else ""
     mapped = _LEGACY_QC_PROCEDURE_MAP.get(val_str)
-    code_prefix = (
-        f"Legacy code {val_str} translates to '{mapped}'.\n\n"
-        if mapped
-        else ""
-    )
+    retired_entry = _RETIRED_QC_PROCEDURE_INFO.get(val_str)
+    if retired_entry is None:
+        retired_entry = next(
+            (
+                (lbl, qc_hint)
+                for lbl, qc_hint in _RETIRED_QC_PROCEDURE_INFO.values()
+                if lbl.casefold() == val_str.casefold()
+            ),
+            None,
+        )
+
+    if mapped:
+        message = (
+            f"Legacy QC_procedure code {val_str} translates to '{mapped}' in OceanSITES v1.4."
+        )
+    elif retired_entry is not None:
+        retired_label, qc_hint = retired_entry
+        label_desc = (
+            f"code {val_str} ('{retired_label}')"
+            if val_str in _RETIRED_QC_PROCEDURE_INFO
+            else f"'{retired_label}'"
+        )
+        hint_text = (
+            f" {qc_hint}"
+            if not _qc_indicator_already_set(extra_attrs, val_str)
+            else ""
+        )
+        message = (
+            f"{label_desc.capitalize()} is a retired v1.2 QC_procedure value.{hint_text} "
+            "Use a v1.4 processing_level such as 'Raw instrument data', "
+            "'Instrument data that has been converted to geophysical values', "
+            "'Data manually reviewed', or 'Other QC process applied'."
+        )
+    else:
+        message = (
+            "Standardized processing_level should be one of: "
+            f"{'; '.join(_PROCESSING_LEVEL_VALUES)}."
+            "\n\nFor custom QC descriptions, start with "
+            "'Other QC process applied: ...' and/or move notes to 'history' or 'comment'"
+        )
+
     ordered_options = (
         [mapped] + [v for v in _PROCESSING_LEVEL_VALUES if v != mapped]
         if mapped in _PROCESSING_LEVEL_VALUES
@@ -4096,11 +4274,7 @@ def _processing_level_problems(
         field=matched_key,
         severity=WARNING,
         message=(
-            f"{code_prefix}"
-            "Standardized processing_level should be one of: "
-            f"{'; '.join(_PROCESSING_LEVEL_VALUES)}."
-            "\n\nFor custom QC descriptions, start with "
-            "'Other QC process applied: ...' and/or move notes to 'history' or 'comment'"
+            message
         ),
         invalid_value=value if isinstance(value, (str, int, float, bool)) else None,
         valid_options=ordered_options,
@@ -4136,6 +4310,7 @@ def _qc_procedure_problems(
         ))
 
         mapped = _LEGACY_QC_PROCEDURE_MAP.get(val_str)
+        retired_entry = _RETIRED_QC_PROCEDURE_INFO.get(val_str)
         if mapped:
             problems.append(Problem(
                 scope=scope,
@@ -4147,7 +4322,31 @@ def _qc_procedure_problems(
                     "under the updated processing_level key."
                 ),
                 invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
-                valid_options=[mapped] if mapped in _PROCESSING_LEVEL_VALUES else None,
+                valid_options=[mapped],
+                field_part="value",
+            ))
+        elif retired_entry is not None:
+            retired_label, qc_hint = retired_entry
+            hint_block = (
+                f"\n\n{qc_hint} "
+                if not _qc_indicator_already_set(extra_attrs, val_str)
+                else ""
+            )
+            problems.append(Problem(
+                scope=scope,
+                var_name=var_name,
+                field=attr_name,
+                severity=WARNING,
+                message=(
+                    f"Legacy QC_procedure code {val_str} ('{retired_label}') has no direct "
+                    "processing_level equivalent in OceanSITES v1.4."
+                    f"{hint_block}"
+                    "\n\nAfter renaming to processing_level, select the processing stage typically "
+                    "'Raw instrument data' for uncalibrated sensor output or "
+                    "'Instrument data that has been converted to geophysical values' if already in physical units.\n\n"
+                ),
+                invalid_value=val if isinstance(val, (str, int, float, bool)) else None,
+                valid_options=list(_PROCESSING_LEVEL_VALUES),
                 field_part="value",
             ))
 
