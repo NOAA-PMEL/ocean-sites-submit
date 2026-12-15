@@ -82,6 +82,7 @@ def generate_derived_file(
     query = select(File).where(
         File.submission_id == submission_id,
         File.category == FileCategory.DATA.value,
+        File.scan_status == "clean",
     )
     if source_file_id is not None:
         query = query.where(File.id == source_file_id)
@@ -119,6 +120,7 @@ def generate_derived_file(
     resolved_mime = mime or source_file.mime or "application/octet-stream"
     rel_filename_str = rel_path.as_posix()
 
+    gen_size_bytes = output_path.stat().st_size if output_path.exists() else None
     if generated_record is None:
         generated_record = File(
             submission_id=submission_id,
@@ -126,6 +128,10 @@ def generate_derived_file(
             category=FileCategory.GENERATED.value,
             mime=resolved_mime,
             source_file_id=source_file.id,
+            scan_status="clean",
+            scan_engine="internal_generated",
+            scan_detail="Generated from verified clean source NetCDF",
+            size_bytes=gen_size_bytes,
         )
         session.add(generated_record)
     else:
@@ -137,6 +143,10 @@ def generate_derived_file(
         generated_record.filename = rel_filename_str
         generated_record.category = FileCategory.GENERATED.value
         generated_record.mime = resolved_mime
+        generated_record.scan_status = "clean"
+        generated_record.scan_engine = "internal_generated"
+        generated_record.scan_detail = "Generated from verified clean source NetCDF"
+        generated_record.size_bytes = gen_size_bytes
         session.add(generated_record)
 
     session.flush()
@@ -172,6 +182,7 @@ def export_ocean_sites_submission(
     src_query = select(File).where(
         File.submission_id == submission_id,
         File.category == FileCategory.DATA.value,
+        File.scan_status == "clean",
     )
     if source_file_id is not None:
         src_query = src_query.where(File.id == source_file_id)

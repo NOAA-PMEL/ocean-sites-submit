@@ -143,10 +143,12 @@ def register_callbacks(app):
         if not state_current_submission:
             raise PreventUpdate
             
-        # Query the underlying DB to see what the generic upload callback just inserted
+        # Query the underlying DB and strictly require scan_status == 'clean'
         df_data = get_data_files(state_current_submission, "data")
-        
-        # If no file exists yet, or it's a structural reset, clear out status silently
+        if not df_data.empty and "scan_status" in df_data.columns:
+            df_data = df_data[df_data["scan_status"] == "clean"]
+
+        # If no clean file exists yet, or it's a structural reset, clear out status silently
         if df_data.empty:
             return {}, {}, "", {}, {}, no_update, None
             
