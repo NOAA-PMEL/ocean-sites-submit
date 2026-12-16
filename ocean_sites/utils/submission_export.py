@@ -238,3 +238,125 @@ def export_ocean_sites_submission(
         generated=generated,
         manifest_path=manifest_path,
     )
+
+def build_ocean_sites_archive_mappings(
+    session: Session,
+    submission: Submission,
+    archive_key: str,
+    archive_config: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """
+    Build verified clean (local_path -> remote_path + expected_sha256) file
+    mappings for outbound archive delivery. Fails closed unless EVERY file on
+    the submission has scan_status == 'clean'.
+    """
+    from ocean_sites.utils import (
+        load_ocean_sites_metadata,
+        load_original_ocean_sites_metadata,
+    )
+
+    sub_id = str(submission.id)
+    cfg = archive_config or {}
+    packaging = str(cfg.get("packaging") or "ndbc_gdac").strip().lower()
+
+    all_sub_files = session.execute(
+        select(File).where(File.submission_id == sub_id).order_by(File.id.asc())
+    ).scalars().all()
+    if not all_sub_files:
+        raise ValueError("At least one clean data file is required before archive delivery.")
+
+    unclean_files = [
+        f"{f.filename} ({f.scan_status})"
+        for f in all_sub_files
+        if str(f.scan_status or "").strip().lower() != "clean"
+    ]
+    if unclean_files:
+        bad_list = ", ".join(unclean_files)
+        raise ValueError(
+            f"All submission files must pass scanning with status 'clean' before delivery (not clean: {bad_list})."
+        )
+
+    edited_meta = load_ocean_sites_metadata(session, sub_id)
+    original_meta = load_original_ocean_sites_metadata(session, sub_id)
+    if not edited_meta:
+        raise ValueError(
+            "Parsed NetCDF metadata is not available yet. Wait for file parsing to finish before submitting."
+        )
+
+    global_attrs = edited_meta.get("global_attributes") or {}
+    site_code = str(global_attrs.get("site_code") or "").strip()
+    if packaging == "ndbc_gdac" and not site_code:
+        raise ValueError(
+            "Global attribute 'site_code' is required to generate manifest.json for NDBC / GDAC delivery."
+        )
+
+    bundle = export_ocean_sites_submission(
+        session=session,
+        submission_id=sub_id,
+        edited_metadata_dict=edited_meta,
+        original_metadata_dict=original_meta,
+    )
+
+    user_email = (
+        submission.dashboard_user.email
+        if getattr(submission, "dashboard_user", None) and submission.dashboard_user.email
+        else "unknown_user"
+    )
+    safe_user = user_email.replace("@", "_at_")
+    safe_site = "".join(
+        ch if (ch.isalnum() or ch in ("-", "_")) else "_"
+        for ch in (site_code or "unknown_site")
+    )
+
+    transport_cfg = cfg.get("transport") or {}
+    remote_dir_tmpl = str(transport_cfg.get("remote_dir") or "{submission_id}")
+    remote_dir = remote_dir_tmpl.format(
+        submission_id=sub_id,
+        site_code=safe_site,
+        dashboard_user=safe_user,
+        archive_key=archive_key,
+    ).strip("/")
+
+    def _dest(rel_name: str) -> str:
+        return f"{remote_dir}/{rel_name}" if remote_dir else rel_name
+
+    mappings: list[dict[str, str]] = [
+        {
+            "local_path": str(bundle.generated.output_path),
+            "remote_path": _dest(bundle.generated.output_path.name),
+            "expected_sha256": bundle.generated.sha256,
+        },
+        {
+            "local_path": str(bundle.generated.sha256_path),
+            "remote_path": _dest(bundle.generated.sha256_path.name),
+            "expected_sha256": compute_sha256(bundle.generated.sha256_path),
+        },
+    ]
+
+    if packaging == "ndbc_gdac":
+        if bundle.manifest_path is None or not bundle.manifest_path.is_file():
+            raise ValueError("Failed to generate NDBC manifest.json for this submission.")
+        mappings.append(
+            {
+                "local_path": str(bundle.manifest_path),
+                "remote_path": _dest(bundle.manifest_path.name),
+                "expected_sha256": compute_sha256(bundle.manifest_path),
+            }
+        )
+
+    supp_files = [
+        f for f in all_sub_files if f.category == FileCategory.SUPPLEMENTAL.value
+    ]
+    submission_dir = Path(UPLOAD_DIRECTORY) / sub_id
+    for supp in supp_files:
+        supp_path = submission_dir / supp.filename
+        if supp_path.is_file():
+            mappings.append(
+                {
+                    "local_path": str(supp_path),
+                    "remote_path": _dest(f"supplemental/{Path(supp.filename).name}"),
+                    "expected_sha256": compute_sha256(supp_path),
+                }
+            )
+
+    return mappings

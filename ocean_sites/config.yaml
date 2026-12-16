@@ -51,19 +51,42 @@ contact:
 allow_multiple_data_files_to_submit: False # should be True/False
 show_validation_counts: True # display error/warning summary column in Submissions table
 
-# # ====================================================================================
-# SUBMISSION ARCHIVES
 # ====================================================================================
-submission_archives: # The options for where data can be submitted to (will get fed into the agGrid.js file in assets)
+# SUBMISSION ARCHIVES
+# Non-secret routing & packaging config lives here; credentials resolve from env vars
+# via <ENV_PREFIX>_BACKEND, <ENV_PREFIX>_SFTP_HOST, <ENV_PREFIX>_SFTP_USER,
+# <ENV_PREFIX>_SFTP_KEY, <ENV_PREFIX>_SFTP_HOST_KEY, or <ENV_PREFIX>_S3_BUCKET.
+# ====================================================================================
+submission_archives:
   - key: ndbc
-    icon: '🛟' 
-    label: 'NDBC'
-    enabled: true 
+    icon: "🛟"
+    label: "NDBC"
+    enabled: true
+    packaging: "ndbc_gdac"          # Delivers curated .nc + .nc.sha256 + manifest.json
+    transport:
+      backend: "local"              # Switch to "sftp" or "s3" (or set NDBC_BACKEND) when live
+      env_prefix: "NDBC"
+      remote_dir: "incoming/{site_code}/{submission_id}"
+      atomic_rename: true
+
   - key: ncei
-    icon: '🏛️' 
-    label: 'NCEI'
-    enabled: true 
-  - key: obis
-    icon: '🔬' 
-    label: 'OBIS'
-    enabled: false # enabled=false will grey out in drop down menu - can tell user that it is coming soon.
+    icon: "🏛️"
+    label: "NCEI"
+    enabled: false
+    packaging: "ncei_archive"       # Delivers curated .nc + .nc.sha256 + supplemental files
+    transport:
+      backend: "local"              # Switch to "sftp" or "s3" (or set NCEI_BACKEND) when live
+      env_prefix: "NCEI"
+      remote_dir: "{dashboard_user}/{submission_id}"
+      atomic_rename: true
+
+  - key: hazy
+    icon: "🧪"
+    label: "Hazy (Dev Test)"
+    enabled: true
+    packaging: "ndbc_gdac"          # Exercises full GDAC bundle (.nc + .sha256 + manifest.json)
+    transport:
+      backend: "local"              # Set HAZY_BACKEND=sftp + HAZY_SFTP_HOST/USER/KEY when routable
+      env_prefix: "HAZY"
+      remote_dir: "ocean_sites_test/{submission_id}"
+      atomic_rename: true
