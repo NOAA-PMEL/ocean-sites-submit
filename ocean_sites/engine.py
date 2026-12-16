@@ -101,3 +101,19 @@ class Engine(PortalEngine):
 
         load_signal = {**merged, "_original_dict": og}
         return merged, load_signal, grid_rows
+
+    def prepare_archive_delivery(
+        self,
+        session,
+        submission,
+        archive_key: str,
+        archive_config: dict,
+    ) -> list[dict[str, str]]:
+        from ocean_sites.utils.submission_export import build_ocean_sites_archive_mappings
+
+        return build_ocean_sites_archive_mappings(
+            session=session,
+            submission=submission,
+            archive_key=archive_key,
+            archive_config=archive_config,
+        )
