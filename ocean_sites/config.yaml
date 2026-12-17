@@ -62,6 +62,7 @@ submission_archives:
     icon: "🛟"
     label: "NDBC"
     enabled: true
+    allow_validation_errors: false
     packaging: "ndbc_gdac"          # Delivers curated .nc + .nc.sha256 + manifest.json
     transport:
       backend: "local"              # Switch to "sftp" or "s3" (or set NDBC_BACKEND) when live
@@ -73,20 +74,29 @@ submission_archives:
     icon: "🏛️"
     label: "NCEI"
     enabled: false
+    allow_validation_errors: false
     packaging: "ncei_archive"       # Delivers curated .nc + .nc.sha256 + supplemental files
     transport:
-      backend: "local"              # Switch to "sftp" or "s3" (or set NCEI_BACKEND) when live
+      backend: "local"              # Keep generic until NCEI transport/routing is finalized
       env_prefix: "NCEI"
-      remote_dir: "{dashboard_user}/{submission_id}"
+      remote_dir: "{submission_id}"
       atomic_rename: true
 
-  - key: hazy
+  - key: pmel_test
     icon: "🧪"
-    label: "Hazy (Dev Test)"
+    label: "PMEL SFTP (Dev Test)"
     enabled: true
-    packaging: "ndbc_gdac"          # Exercises full GDAC bundle (.nc + .sha256 + manifest.json)
+    allow_validation_errors: true
+    packaging: "ndbc_gdac"
     transport:
-      backend: "local"              # Set HAZY_BACKEND=sftp + HAZY_SFTP_HOST/USER/KEY when routable
-      env_prefix: "HAZY"
-      remote_dir: "ocean_sites_test/{submission_id}"
+      backend: "sftp"
+      env_prefix: "PMEL_TEST"
+      host: "sftp.pmel.noaa.gov"
+      port: 22
+      username: "ncei_sftp"
+      base_dir: "/data/ocean_sites/app_testing"
+      remote_dir: "{submission_id}"
       atomic_rename: true
+      disabled_pubkeys:
+        - "rsa-sha2-512"
+        - "rsa-sha2-256"
