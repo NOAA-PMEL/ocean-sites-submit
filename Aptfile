@@ -1,0 +1,6 @@
+postgresql-client
+postgresql-client-common
+libpq-dev
+unzip
+clamav
+clamav-freshclam
