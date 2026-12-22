@@ -463,7 +463,7 @@ class NetcdfUncertaintyVariableSchema(NetcdfVariableBaseSchema):
     """Strict schema for uncertainty variables"""
     var_type: VarType = VarType.UNCERTAINTY
     units: str
-    fill_value: float = Field(alias="_FillValue")
+    fill_value: str = Field(alias="_FillValue")
 
 class NetcdfInstrumentVariableSchema(NetcdfVariableBaseSchema):
     """Relaxed schema for OceanSITES §5.3 umbrella and ancillary instrument variables."""

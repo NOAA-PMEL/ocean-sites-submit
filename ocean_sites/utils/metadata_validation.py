@@ -2794,13 +2794,14 @@ def _parse_flag_values(raw: Any) -> set[str]:
         t = str(item).strip().strip("\x00")
         if not t:
             continue
-        try:
-            f = float(t)
+        num = _parse_numeric(t)
+        if isinstance(num, (int, float, np.number)):
+            f = float(num)
             if math.isnan(f):
                 normalized.add("nan")
             else:
                 normalized.add(str(int(f)) if f.is_integer() else str(f))
-        except ValueError:
+        else:
             normalized.add(t)
     return normalized
 
@@ -3441,7 +3442,7 @@ def _instrument_reference_problems(variables: list[dict]) -> list[Problem]:
     return problems
 
 def _parse_numeric(val):
-    """Return a float/int if val is numeric (or a numeric string), else None."""
+    """Return a float/int if val is numeric (or a numeric string, including CDL 'NaNf'/'-999.0f'), else None."""
     if isinstance(val, bool) or val is None:
         return None
     if isinstance(val, (int, float, np.number)):
@@ -3456,25 +3457,34 @@ def _parse_numeric(val):
             try:
                 return float(s)
             except ValueError:
+                if len(s) > 1 and s[-1] in ("f", "F", "d", "D"):
+                    try:
+                        return float(s[:-1])
+                    except ValueError:
+                        return None
                 return None
     return None
 
+
 def _numeric_attr_problems(var: dict) -> list[Problem]:
     """
-    Validate that fill/missing value attributes, valid_min, and valid_max:
-      1. Are numeric and compatible with the parent variable's dtype.
+    CF §2.5.1 / §2.5.2 numeric attribute checks for a single variable:
+      1. _FillValue, missing_value, valid_min, valid_max parse cleanly and fit variable dtype.
       2. All fill/missing attributes (e.g., _FillValue and missing_value) agree in value.
+      3. valid_min < valid_max when both are present.
     """
     problems: list[Problem] = []
-    name = var.get("name") or "(unnamed)"
+    name = var.get("name")
     raw_dtype = var.get("dtype")
+    if not raw_dtype:
+        return problems
 
     try:
-        dt = np.dtype(raw_dtype) if raw_dtype else None
+        dt = np.dtype(raw_dtype)
     except TypeError:
-        dt = None
+        return problems
 
-    if dt is None or not (np.issubdtype(dt, np.integer) or np.issubdtype(dt, np.floating)):
+    if not (np.issubdtype(dt, np.integer) or np.issubdtype(dt, np.floating)):
         return problems
 
     extra = var.get("extra_attrs") or {}
@@ -3517,7 +3527,17 @@ def _numeric_attr_problems(var: dict) -> list[Problem]:
 
         if np.issubdtype(dt, np.integer):
             info = np.iinfo(dt)
-            if isinstance(num, float) and not num.is_integer():
+            if isinstance(num, (float, np.floating)) and not math.isfinite(float(num)):
+                problems.append(Problem(
+                    scope=VARIABLE,
+                    var_name=name,
+                    field=attr_name,
+                    severity=ERROR,
+                    message=f"'{attr_name}' ({raw_val}) cannot be NaN or infinite for integer type {dt.name}.",
+                    invalid_value=str(raw_val),
+                ))
+                continue
+            if isinstance(num, (float, np.floating)) and not float(num).is_integer():
                 problems.append(Problem(
                     scope=VARIABLE,
                     var_name=name,

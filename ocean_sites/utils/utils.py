@@ -1,4 +1,5 @@
 import copy
+import re
 import numpy as np
 import math
 from datetime import datetime, timezone
@@ -26,6 +27,10 @@ VARIABLES = "variables"
 # types once numpy scalars are unwrapped (e.g. fill_value)
 VARIABLE_STRING_FIELDS = ("_FillValue", "flag_values", "flag_meanings", "axis", "standard_name", "long_name", "units")
 
+_FILL_OR_MISSING_KEY_RE = re.compile(
+    r"^_*fill_?value_*$|^_*missing_?value_*$", re.IGNORECASE
+)
+
 GLOBAL_ATTR_EXCLUDE = {"id", "oads_metadata_id", "og_netcdf_metadata", "extra_global_attrs"}
 GLOBAL_ATTR_FIELDS = tuple(
     c.name for c in NetcdfGlobalAttributes.__table__.columns 
@@ -52,6 +57,17 @@ def _format_value_for_ui(value):
         return ""
     return value
     
+def _nan_fill_to_str(raw_val) -> Optional[str]:
+    """If raw_val is a floating NaN scalar (or 1-element NaN array), return 'NaNf' or 'NaN'."""
+    if isinstance(raw_val, np.ndarray) and raw_val.ndim <= 1 and raw_val.size == 1 and np.issubdtype(raw_val.dtype, np.floating):
+        raw_val = raw_val.reshape(())[()]
+    if isinstance(raw_val, np.floating) and np.isnan(raw_val):
+        return "NaNf" if isinstance(raw_val, (np.float16, np.float32)) else "NaN"
+    if isinstance(raw_val, float) and math.isnan(raw_val):
+        return "NaN"
+    return None
+
+
 def _sanitize_for_json(value):
     """
     Recursively converts numpy scalar/array types and byte strings into
@@ -73,7 +89,15 @@ def _sanitize_for_json(value):
     if isinstance(value, np.ndarray):
         return [_sanitize_for_json(x) for x in value.tolist()]
     if isinstance(value, dict):
-        return {k: _sanitize_for_json(v) for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _FILL_OR_MISSING_KEY_RE.match(k.strip()):
+                nan_str = _nan_fill_to_str(v)
+                if nan_str is not None:
+                    out[k] = nan_str
+                    continue
+            out[k] = _sanitize_for_json(v)
+        return out
     if isinstance(value, (list, tuple)):
         return [_sanitize_for_json(v) for v in value]
     if isinstance(value, str) and value.strip() == "": # remove empty strings and make None

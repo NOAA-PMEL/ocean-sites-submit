@@ -1,3 +1,4 @@
+import math
 import numpy as np
 from ocean_sites.models import (
     DataMode, 
@@ -49,16 +50,38 @@ def _normalize(value):
         return value.strip()
     return value
 
+def _parse_cdl_float(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float, np.number)):
+        return float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            if len(s) > 1 and s[-1] in ("f", "F", "d", "D"):
+                return float(s[:-1])
+    raise ValueError(f"Not a float: {val!r}")
+
+
 def _is_equal(orig_val, curr_val):
     """Checks equality, falling back to float comparison for numeric mismatches 
-    (e.g. '10.0' vs 10)
+    (e.g. '10.0' vs 10, 'NaNf' vs 'NaN')
     """
     if orig_val == curr_val:
         return True
     
     if orig_val is not None and curr_val is not None:
         try:
-            return float(orig_val) == float(curr_val)
+            f1 = _parse_cdl_float(orig_val)
+            f2 = _parse_cdl_float(curr_val)
+            if f1 is not None and f2 is not None:
+                if math.isnan(f1) and math.isnan(f2):
+                    return True
+                return f1 == f2
         except (ValueError, TypeError):
             pass
             
