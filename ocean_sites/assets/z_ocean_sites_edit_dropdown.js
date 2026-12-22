@@ -1,12 +1,14 @@
 (function () {
     function customEditDropdownButton(props) {
         const [open, setOpen] = React.useState(false);
-        const [dropUp, setDropUp] = React.useState(false);
+        const [menuPos, setMenuPos] = React.useState(null);
         const [hoveredIdx, setHoveredIdx] = React.useState(null);
         const [, forceUpdate] = React.useReducer(function (x) {
             return x + 1;
         }, 0);
         const wrapperRef = React.useRef(null);
+        const buttonRef = React.useRef(null);
+        const menuRef = React.useRef(null);
 
         React.useEffect(function () {
             const node = props.node;
@@ -29,27 +31,66 @@
             : [];
         const hasGenerated = generatedFiles.length > 0;
 
-        React.useEffect(function () {
-            if (!open || !wrapperRef.current) return;
-            const gridViewport =
-                wrapperRef.current.closest('.ag-body-viewport') || document.body;
-            const buttonRect = wrapperRef.current.getBoundingClientRect();
-            const gridRect = gridViewport.getBoundingClientRect();
-            const spaceBelow = gridRect.bottom - buttonRect.bottom;
-            setDropUp(spaceBelow < 185);
+        React.useLayoutEffect(function () {
+            if (!open || !buttonRef.current) return;
+
+            function updatePosition() {
+                const rect = buttonRef.current.getBoundingClientRect();
+                const estimatedHeight = 185;
+                const spaceBelow = window.innerHeight - rect.bottom;
+                const dropUp = spaceBelow < estimatedHeight && rect.top > estimatedHeight;
+                const right = Math.max(8, window.innerWidth - rect.right);
+
+                setMenuPos(
+                    dropUp
+                        ? {
+                              bottom: window.innerHeight - rect.top + 5,
+                              top: 'auto',
+                              right: right,
+                          }
+                        : {
+                              top: rect.bottom + 5,
+                              bottom: 'auto',
+                              right: right,
+                          }
+                );
+            }
+
+            updatePosition();
+            window.addEventListener('resize', updatePosition);
+            return function () {
+                window.removeEventListener('resize', updatePosition);
+            };
         }, [open]);
 
         React.useEffect(function () {
+            if (!open) return;
+
             function handleClickOutside(e) {
-                if (wrapperRef.current && !wrapperRef.current.contains(e.target)) {
+                const inWrapper = wrapperRef.current && wrapperRef.current.contains(e.target);
+                const inMenu = menuRef.current && menuRef.current.contains(e.target);
+                if (!inWrapper && !inMenu) {
                     setOpen(false);
                 }
             }
+
+            function handleScroll() {
+                setOpen(false);
+            }
+
+            function handleKeyDown(e) {
+                if (e.key === 'Escape') setOpen(false);
+            }
+
             document.addEventListener('mousedown', handleClickOutside);
+            window.addEventListener('scroll', handleScroll, true);
+            document.addEventListener('keydown', handleKeyDown);
             return function () {
                 document.removeEventListener('mousedown', handleClickOutside);
+                window.removeEventListener('scroll', handleScroll, true);
+                document.removeEventListener('keydown', handleKeyDown);
             };
-        }, []);
+        }, [open]);
 
         function handleSelect(target) {
             setOpen(false);
@@ -72,6 +113,114 @@
             { target: 'step-2', icon: '📎', label: 'Supplemental Files' },
         ];
 
+        const menuNode =
+            open && menuPos
+                ? React.createElement(
+                      'div',
+                      {
+                          ref: menuRef,
+                          style: {
+                              position: 'fixed',
+                              top: menuPos.top,
+                              bottom: menuPos.bottom,
+                              right: menuPos.right,
+                              background: '#1e1e1e',
+                              border: '1px solid #00b4d8',
+                              borderRadius: '6px',
+                              boxShadow: '0 4px 16px rgba(0, 180, 216, 0.25)',
+                              minWidth: '215px',
+                              padding: '4px 0',
+                              zIndex: 99999,
+                              fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+                          },
+                      },
+                      menuItems.map(function (item, idx) {
+                          const isHovered = hoveredIdx === idx;
+                          return React.createElement(
+                              'div',
+                              {
+                                  key: item.target,
+                                  onClick: function () {
+                                      handleSelect(item.target);
+                                  },
+                                  onMouseEnter: function () {
+                                      setHoveredIdx(idx);
+                                  },
+                                  onMouseLeave: function () {
+                                      setHoveredIdx(null);
+                                  },
+                                  style: {
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: '10px',
+                                      padding: '8px 14px',
+                                      fontSize: '12.5px',
+                                      fontWeight: '600',
+                                      fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+                                      color: '#e6e6e6',
+                                      cursor: 'pointer',
+                                      backgroundColor: isHovered
+                                          ? 'rgba(0, 180, 216, 0.14)'
+                                          : 'transparent',
+                                      whiteSpace: 'nowrap',
+                                  },
+                              },
+                              React.createElement('span', null, item.icon),
+                              React.createElement('span', null, item.label)
+                          );
+                      }),
+                      React.createElement('div', {
+                          style: {
+                              height: '1px',
+                              backgroundColor: 'rgba(0, 180, 216, 0.25)',
+                              margin: '4px 0',
+                          },
+                      }),
+                      React.createElement(
+                          'div',
+                          {
+                              onClick: handleDownloadNetcdf,
+                              onMouseEnter: function () {
+                                  if (hasGenerated) setHoveredIdx('download-nc');
+                              },
+                              onMouseLeave: function () {
+                                  setHoveredIdx(null);
+                              },
+                              title: hasGenerated
+                                  ? 'Download metadata-patched NetCDF (.nc)'
+                                  : 'Open Metadata and click Save to generate the patched NetCDF first',
+                              style: {
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '10px',
+                                  padding: '8px 14px',
+                                  fontSize: '12.5px',
+                                  fontWeight: '600',
+                                  fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+                                  color: hasGenerated ? '#38d9a9' : '#666',
+                                  cursor: hasGenerated ? 'pointer' : 'not-allowed',
+                                  backgroundColor:
+                                      hasGenerated && hoveredIdx === 'download-nc'
+                                          ? 'rgba(56, 217, 169, 0.12)'
+                                          : 'transparent',
+                                  whiteSpace: 'nowrap',
+                              },
+                          },
+                          React.createElement(
+                              'span',
+                              null,
+                              hasGenerated
+                                  ? 'Download Edited NetCDF'
+                                  : 'Edited NetCDF Not Ready'
+                          )
+                      )
+                  )
+                : null;
+
+        const hasPortal =
+            typeof window.ReactDOM !== 'undefined' &&
+            typeof window.ReactDOM.createPortal === 'function';
+
         return React.createElement(
             'div',
             {
@@ -85,6 +234,7 @@
             React.createElement(
                 'button',
                 {
+                    ref: buttonRef,
                     onClick: function () {
                         setOpen(function (o) {
                             return !o;
@@ -120,106 +270,10 @@
                     '▾'
                 )
             ),
-            open &&
-                React.createElement(
-                    'div',
-                    {
-                        style: {
-                            position: 'absolute',
-                            top: dropUp ? 'auto' : 'calc(100% + 5px)',
-                            bottom: dropUp ? 'calc(100% + 5px)' : 'auto',
-                            right: 0,
-                            background: '#1e1e1e',
-                            border: '1px solid #00b4d8',
-                            borderRadius: '6px',
-                            boxShadow: '0 4px 16px rgba(0, 180, 216, 0.25)',
-                            minWidth: '215px',
-                            padding: '4px 0',
-                            zIndex: 1001,
-                            fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                        },
-                    },
-                    menuItems.map(function (item, idx) {
-                        const isHovered = hoveredIdx === idx;
-                        return React.createElement(
-                            'div',
-                            {
-                                key: item.target,
-                                onClick: function () {
-                                    handleSelect(item.target);
-                                },
-                                onMouseEnter: function () {
-                                    setHoveredIdx(idx);
-                                },
-                                onMouseLeave: function () {
-                                    setHoveredIdx(null);
-                                },
-                                style: {
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '10px',
-                                    padding: '8px 14px',
-                                    fontSize: '12.5px',
-                                    fontWeight: '600',
-                                    fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                                    color: '#e6e6e6',
-                                    cursor: 'pointer',
-                                    backgroundColor: isHovered
-                                        ? 'rgba(0, 180, 216, 0.14)'
-                                        : 'transparent',
-                                    whiteSpace: 'nowrap',
-                                },
-                            },
-                            React.createElement('span', null, item.icon),
-                            React.createElement('span', null, item.label)
-                        );
-                    }),
-                    React.createElement('div', {
-                        style: {
-                            height: '1px',
-                            backgroundColor: 'rgba(0, 180, 216, 0.25)',
-                            margin: '4px 0',
-                        },
-                    }),
-                    React.createElement(
-                        'div',
-                        {
-                            onClick: handleDownloadNetcdf,
-                            onMouseEnter: function () {
-                                if (hasGenerated) setHoveredIdx('download-nc');
-                            },
-                            onMouseLeave: function () {
-                                setHoveredIdx(null);
-                            },
-                            title: hasGenerated
-                                ? 'Download metadata-patched NetCDF (.nc)'
-                                : 'Open Metadata and click Save to generate the patched NetCDF first',
-                            style: {
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '10px',
-                                padding: '8px 14px',
-                                fontSize: '12.5px',
-                                fontWeight: '600',
-                                fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-                                color: hasGenerated ? '#38d9a9' : '#666',
-                                cursor: hasGenerated ? 'pointer' : 'not-allowed',
-                                backgroundColor:
-                                    hasGenerated && hoveredIdx === 'download-nc'
-                                        ? 'rgba(56, 217, 169, 0.12)'
-                                        : 'transparent',
-                                whiteSpace: 'nowrap',
-                            },
-                        },
-                        React.createElement(
-                            'span',
-                            null,
-                            hasGenerated
-                                ? 'Download Edited NetCDF'
-                                : 'Edited NetCDF Not Ready'
-                        )
-                    )
-                )
+            menuNode &&
+                (hasPortal
+                    ? window.ReactDOM.createPortal(menuNode, document.body)
+                    : menuNode)
         );
     }
 
