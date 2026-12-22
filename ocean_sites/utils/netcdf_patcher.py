@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import re
@@ -430,6 +431,18 @@ class NetcdfMetadataPatcher:
 
             result.patched_variables.append(var_name)
 
+    @staticmethod
+    def _parse_cdl_float(value: Any) -> float:
+        if isinstance(value, str):
+            s = value.strip()
+            try:
+                return float(s)
+            except ValueError:
+                if len(s) > 1 and s[-1] in ("f", "F", "d", "D"):
+                    return float(s[:-1])
+                raise
+        return float(value)
+
     def _cast_scalar_to_dtype(
         self, value: Any, nc_dtype: np.dtype, key: str, var_name: str
     ) -> Any:
@@ -438,19 +451,19 @@ class NetcdfMetadataPatcher:
 
         try:
             if np.issubdtype(nc_dtype, np.floating):
-                return nc_dtype.type(float(value))
+                return nc_dtype.type(self._parse_cdl_float(value))
 
             if np.issubdtype(nc_dtype, np.integer):
                 if isinstance(value, str):
                     try:
                         num = int(value)
                     except ValueError:
-                        fval = float(value)
-                        if not fval.is_integer():
+                        fval = self._parse_cdl_float(value)
+                        if not math.isfinite(fval) or not fval.is_integer():
                             raise ValueError(f"Non-integer value {value!r}")
                         num = int(fval)
                 elif isinstance(value, float):
-                    if not value.is_integer():
+                    if not math.isfinite(value) or not value.is_integer():
                         raise ValueError(f"Non-integer value {value!r}")
                     num = int(value)
                 else:
@@ -494,7 +507,7 @@ class NetcdfMetadataPatcher:
             try:
                 if isinstance(value, str):
                     parts = [p for p in value.replace(",", " ").split() if p]
-                    arr = np.array([float(p) for p in parts], dtype=nc_dtype)
+                    arr = np.array([self._parse_cdl_float(p) for p in parts], dtype=nc_dtype)
                 else:
                     arr = np.asarray(value, dtype=nc_dtype)
                 return (key, arr)
@@ -508,7 +521,10 @@ class NetcdfMetadataPatcher:
 
     def _normalize_attr_value(self, value: Any, key: str, var_name: str) -> Any:
         if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
-            _, value = value
+            _, typed_val = value
+            if isinstance(typed_val, np.floating):
+                return typed_val
+            value = typed_val
         if isinstance(value, np.generic):
             return value.item()
         if isinstance(value, np.ndarray):

@@ -1,3 +1,4 @@
+import math
 import xarray as xr
 import re
 from typing import Any
@@ -15,7 +16,30 @@ def _pop_fill_value_alias(attribute_dict: dict) -> Any:
         if isinstance(key, str) and _FILL_VALUE_ALIAS_RE.match(key.strip()):
             return attribute_dict.pop(key)
     return None
-    
+
+
+def _normalize_nc_var_attr(value: Any) -> Any:
+    """Preserve floating-point NaN variable attributes as CDL strings ('NaNf' / 'NaN')."""
+    if isinstance(value, np.ndarray):
+        if value.ndim <= 1 and value.size == 1 and np.issubdtype(value.dtype, np.floating):
+            scalar = value.reshape(())[()]
+            if np.isnan(scalar):
+                return "NaNf" if isinstance(scalar, (np.float16, np.float32)) else "NaN"
+        if np.issubdtype(value.dtype, np.floating) and np.isnan(value).any():
+            is_f32 = value.dtype in (np.dtype("float16"), np.dtype("float32"))
+            nan_token = "NaNf" if is_f32 else "NaN"
+            return [
+                nan_token if (isinstance(x, (float, np.floating)) and np.isnan(x)) else x
+                for x in value.tolist()
+            ]
+        return value
+    if isinstance(value, np.floating) and np.isnan(value):
+        return "NaNf" if isinstance(value, (np.float16, np.float32)) else "NaN"
+    if isinstance(value, float) and math.isnan(value):
+        return "NaN"
+    return value
+
+
 class OceanSitesNetcdfParser:
 
     # SQL Alchemy NetcdfGlobalAttributes fields
@@ -221,7 +245,8 @@ class OceanSitesNetcdfParser:
         # Process coordinate variables first:
         try:
             for name, var in self.ds.coords.items():
-                attribute_dict, required_fields = self.peel_out_required_var_attrs(dict(var.attrs), var_type="coordinate")
+                raw_attrs = {k: _normalize_nc_var_attr(v) for k, v in var.attrs.items()}
+                attribute_dict, required_fields = self.peel_out_required_var_attrs(raw_attrs, var_type="coordinate")
                 var_info = {
                     self.NAME: name,
                     self.VAR_TYPE: self.COORDINATE,
@@ -241,8 +266,9 @@ class OceanSitesNetcdfParser:
         try:
             for name, var in self.ds.data_vars.items():
                 var_type = infer_special_variable_type(name) or self.DATA
+                raw_attrs = {k: _normalize_nc_var_attr(v) for k, v in var.attrs.items()}
                 attribute_dict, required_fields = self.peel_out_required_var_attrs(
-                    dict(var.attrs), var_type=var_type
+                    raw_attrs, var_type=var_type
                 )
                 var_info = {
                     self.NAME: name,

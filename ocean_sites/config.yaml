@@ -62,7 +62,7 @@ submission_archives:
     icon: "🛟"
     label: "NDBC"
     enabled: true
-    allow_validation_errors: false
+    validation_error_policy: "confirm"
     packaging: "ndbc_gdac"          # Delivers curated .nc + .nc.sha256 + manifest.json
     transport:
       backend: "local"              # Switch to "sftp" or "s3" (or set NDBC_BACKEND) when live
@@ -74,7 +74,7 @@ submission_archives:
     icon: "🏛️"
     label: "NCEI"
     enabled: false
-    allow_validation_errors: false
+    validation_error_policy: "block"
     packaging: "ncei_archive"       # Delivers curated .nc + .nc.sha256 + supplemental files
     transport:
       backend: "local"              # Keep generic until NCEI transport/routing is finalized
@@ -86,7 +86,7 @@ submission_archives:
     icon: "🧪"
     label: "PMEL SFTP (Dev Test)"
     enabled: true
-    allow_validation_errors: true
+    validation_error_policy: "allow"
     packaging: "ndbc_gdac"
     transport:
       backend: "sftp"
