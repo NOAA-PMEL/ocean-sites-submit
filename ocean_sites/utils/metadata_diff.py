@@ -28,11 +28,26 @@ FIXED_GLOBAL_ATTR_FIELDS = (
 )
 
 FIXED_VARIABLE_FIELDS = (
-    "var_type", "dtype",# "dimensions",
+    "var_type", "dtype", "dimensions",
     "standard_name", "long_name", "units", "_FillValue", "coordinates",
     "axis", "flag_values", "flag_meanings"
 )
 
+def _normalize_dimensions(value):
+    """Normalize list/tuple/string dimension specs into a canonical space-separated
+    string while preserving exact dimension order (e.g. 'DEPTH TIME' != 'TIME DEPTH').
+    """
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        parts = [str(d).strip() for d in value if str(d).strip()]
+    elif isinstance(value, str):
+        cleaned = value.strip().strip("()[]")
+        parts = [p.strip() for p in cleaned.replace(",", " ").split() if p.strip()]
+    else:
+        return _normalize(value)
+    return " ".join(parts) if parts else None
+    
 def _normalize(value):
     """
     Treats None and '' (or whitespace-only strings) as equivalen "no value" --
@@ -266,8 +281,12 @@ def _diff_variable_fields(original: dict, current: dict) -> dict:
     """
     changed = []
     for field in FIXED_VARIABLE_FIELDS:
-        orig_val = _normalize(original.get(field))
-        curr_val = _normalize(current.get(field))
+        if field == "dimensions":
+            orig_val = _normalize_dimensions(original.get(field))
+            curr_val = _normalize_dimensions(current.get(field))
+        else:
+            orig_val = _normalize(original.get(field))
+            curr_val = _normalize(current.get(field))
         if not _is_equal(orig_val, curr_val):
             changed.append({"field": field, "original": orig_val, "current": curr_val})
 
@@ -294,31 +313,39 @@ def _diff_variable_fields(original: dict, current: dict) -> dict:
 
     return {"changed": changed, "added": added, "removed": removed}
 
+def _format_dim_spec(dim: dict) -> str:
+    size = dim.get("size")
+    unlimited = bool(dim.get("unlimited"))
+    return f"{size} (unlimited)" if unlimited else str(size)
+
+
+def diff_dimensions(original: list, current: list) -> dict:
+    """Compare file-level dimensions lists: [{'name': str, 'size': int, 'unlimited': bool}, ...]."""
+    orig_by_name = {d.get("name"): d for d in (original or []) if isinstance(d, dict) and d.get("name")}
+    curr_by_name = {d.get("name"): d for d in (current or []) if isinstance(d, dict) and d.get("name")}
+
+    added = [
+        {"field": name, "current": _format_dim_spec(curr_by_name[name])}
+        for name in sorted(curr_by_name.keys() - orig_by_name.keys())
+    ]
+    removed = [
+        {"field": name, "original": _format_dim_spec(orig_by_name[name])}
+        for name in sorted(orig_by_name.keys() - curr_by_name.keys())
+    ]
+    changed = []
+    for name in sorted(orig_by_name.keys() & curr_by_name.keys()):
+        orig_spec = _format_dim_spec(orig_by_name[name])
+        curr_spec = _format_dim_spec(curr_by_name[name])
+        if orig_spec != curr_spec:
+            changed.append({"field": name, "original": orig_spec, "current": curr_spec})
+
+    return {"changed": changed, "added": added, "removed": removed}
+
+
 def build_metadata_diff(original: dict, current: dict, issues: list = None) -> dict:
     """
-    Top-level entry point: combines the global-attribute diff, the variable diff,
-    and any enum-validation issues from the most recent save into one structure
-    for the UI to render.
-
-    original / current: full metadata dicts shape like
-    {"global_attributes": {...}, "variables": [...], "dimensions": [...]}
-    (dimensions intentionally excluded -- not user-editable)
-
-    issues: the list returned by save_all_ocean_sites_metadata, e.g.
-    [{"record": "global_attributes", "field": "data_mode",
-    "invalid_value": "Realtime", "valid_options": ["R", "P", "D", "M"]}, ...]
-    Matches the "global_attributes" / "variable:{name}" record labels used 
-    in that function.
-
-    Returns:
-        {
-            "global_attributes": {"changed" [...], "added": [...], "removed": [....]},
-            "variables": {"added": [...], "removed": [...], "changed": [...]},
-            "issues": {
-                "global_attributes": [...],     # issues with record == "global_attributes"
-                "variables": [...], ...}        # issues grouped by variable name 
-            },
-        }
+    Top-level entry point: combines the global-attribute diff, file-level dimensions
+    diff, variable diff, and enum-validation issues into one structure for the UI.
     """
     original = original or {}
     current = current or {}
@@ -328,6 +355,9 @@ def build_metadata_diff(original: dict, current: dict, issues: list = None) -> d
     global_diff = diff_global_attributes(
         initial_baseline.get("global_attributes"), current.get("global_attributes")
     )
+    dimensions_diff = diff_dimensions(
+        initial_baseline.get("dimensions"), current.get("dimensions")
+    )
     variables_diff = diff_variables(
         initial_baseline.get("variables"), current.get("variables")
     )
@@ -335,6 +365,7 @@ def build_metadata_diff(original: dict, current: dict, issues: list = None) -> d
 
     diff = {
         "global_attributes": global_diff,
+        "dimensions": dimensions_diff,
         "variables": variables_diff,
         "issues": issues,
         "file_history": original.get("_file_history") or [],
@@ -350,9 +381,7 @@ def build_metadata_diff(original: dict, current: dict, issues: list = None) -> d
 def summarize_diff_counts(diff: dict) -> dict:
     """
     Reduces the full diff from build_metadata_diff into total changed/added/removed
-    counts across global attributes AND variables (including field-level adds/removes)
-    within a changed variable's extra_attrs). Single source of truth for the changes
-    bar and, later, the ledger -- both should call this rather than recount themselves.
+    counts across global attributes, dimensions, and variables.
     """
     changed = len(diff["global_attributes"]["changed"])
     added = len(diff["global_attributes"]["added"])
@@ -360,6 +389,11 @@ def summarize_diff_counts(diff: dict) -> dict:
 
     if diff.get("filename_change"):
         changed += 1
+
+    dims = diff.get("dimensions") or {}
+    changed += len(dims.get("changed", []))
+    added += len(dims.get("added", []))
+    removed += len(dims.get("removed", []))
 
     added += len(diff["variables"]["added"])
     removed += len(diff["variables"]["removed"])

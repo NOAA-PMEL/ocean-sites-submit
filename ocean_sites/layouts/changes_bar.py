@@ -140,10 +140,31 @@ def build_ledger_children(diff: dict):
     if ga_items:
         sections.append(_ledger_group('Global attributes', ga_items))
 
+    dims = diff.get('dimensions') or {}
+    dim_items = (
+        [_ledger_item('changed', e['field'], original=e['original'], current=e['current']) for e in dims.get('changed', [])]
+        + [_ledger_item('added', e['field'], current=e['current']) for e in dims.get('added', [])]
+        + [_ledger_item('removed', e['field'], original=e['original']) for e in dims.get('removed', [])]
+    )
+    if dim_items:
+        sections.append(_ledger_group('Dimensions', dim_items))
+
+    def _var_sig(var_dict):
+        if not isinstance(var_dict, dict):
+            return None
+        dtype = var_dict.get('dtype')
+        raw_dims = var_dict.get('dimensions')
+        if isinstance(raw_dims, (list, tuple)):
+            dim_str = ' '.join(str(d) for d in raw_dims if str(d).strip())
+        else:
+            dim_str = str(raw_dims or '').strip()
+        parts = [p for p in (dtype, f"({dim_str})" if dim_str else None) if p]
+        return ' '.join(parts) if parts else None
+
     vr = diff.get('variables', {})
     var_items = (
-        [_ledger_item('added', f"{e['name']} (new variable)") for e in vr.get('added', [])]
-        + [_ledger_item('removed', f"{e['name']} (variable removed)") for e in vr.get('removed', [])]
+        [_ledger_item('added', f"{e['name']} (new variable)", current=_var_sig(e.get('current'))) for e in vr.get('added', [])]
+        + [_ledger_item('removed', f"{e['name']} (variable removed)", original=_var_sig(e.get('original'))) for e in vr.get('removed', [])]
     )
     for entry in vr.get('changed', []):
         name = entry['name']
@@ -155,7 +176,7 @@ def build_ledger_children(diff: dict):
         sections.append(_ledger_group('Variables', var_items))
 
     if not sections:
-        return [html.P('No chnages yet.', style={'color': '#555', 'fontStyle': 'italic', 'fontSize': '12px'})]
+        return [html.P('No changes yet.', style={'color': '#555', 'fontStyle': 'italic', 'fontSize': '12px'})]
 
     return sections
 
