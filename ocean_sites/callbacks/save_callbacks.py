@@ -49,6 +49,7 @@ from portal_core.utils.carryover import (
     extract_prior_portal_edits,
     filter_matching_edits,
 )
+from portal_core.utils.file_display_utils import build_banner
 
 
 # Which tab owns which problem scope (must match the ids of the tabs given in instance_config.yaml)
@@ -413,7 +414,7 @@ def register_callbacks(app):
         return metadata_dict, original_dict, load_signal, "", ""
 
     @app.callback(
-        Output('notifications', 'children', allow_duplicate=True),
+        Output('grid-notifications', 'children', allow_duplicate=True),
         Output('metadata-save-status', 'children'),
         Output('metadata-modal-overlay', 'style', allow_duplicate=True),
         Output('wizard-panel', 'style', allow_duplicate=True),
@@ -668,17 +669,15 @@ def register_callbacks(app):
             )
 
         if errors:
-            top_banner = _dismissible_banner(
+            top_banner = build_banner(
                 f"Saved as draft. {len(errors)} thing{'s' if len(errors) != 1 else ''} "
                 f"still need fixing before this can be submitted.",
-                'btn-dismiss-notification',
-                is_warning=True,
+                tone="warn",
             )
         else:
-            top_banner = _dismissible_banner(
+            top_banner = build_banner(
                 '✅ Metadata successfully saved.',
-                'btn-dismiss-notification',
-                is_warning=False,
+                tone="ok",
             )
 
         return (
