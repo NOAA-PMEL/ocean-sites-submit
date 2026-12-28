@@ -62,6 +62,7 @@ from ocean_sites.utils.metadata_diff import (
     GLOBAL_ATTR_ENUM_FIELDS,
 )
 from ocean_sites.utils.variable_types import collect_instrument_variable_names
+from portal_core.utils.vocabularies import get_file_mtime_ns, resolve_vocabulary_path
 
 
 # --------------------------------------------------------------
@@ -4402,54 +4403,50 @@ def _normalize_l22_id(raw_code: str) -> str:
 def _get_seavox_preferred_labels(collection_id: str) -> tuple[frozenset[str] | None, str | None]:
     global _SEAVOX_CACHE
     collection_id = collection_id.upper()
-    
-    # 1. Return instantly from RAM if we've already loaded it
-    if collection_id in _SEAVOX_CACHE:
-        return _SEAVOX_CACHE[collection_id], None
 
-    # 2. Read from the local JSON file
+    assets_dir = os.path.join(os.path.dirname(__file__), "..", "assets")
+    json_path = resolve_vocabulary_path(f"seavox_{collection_id}.json", fallback_dir=assets_dir)
+    mtime_ns = get_file_mtime_ns(json_path)
+
+    cached = _SEAVOX_CACHE.get(collection_id)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1], None
+
     try:
-        current_dir = os.path.dirname(__file__)
-        json_path = os.path.join(current_dir, "..", "assets", f"seavox_{collection_id.upper()}.json")
-        
         with open(json_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
 
-        # Slimmed L22 format is {L22_ID: prefLabel}; return the IDs directly for L22
         if collection_id in {"L22", "C17"} and isinstance(data, dict) and "@graph" not in data:
             ids = {_normalize_l22_id(k) for k in data if isinstance(k, str) and k.strip()}
             if not ids:
                 return None, f"Local SeaVoX {collection_id} file contains no valid IDs."
             frozen_ids = frozenset(ids)
-            _SEAVOX_CACHE[collection_id] = frozen_ids
+            _SEAVOX_CACHE[collection_id] = (mtime_ns, frozen_ids)
             return frozen_ids, None
-            
+
         labels = set()
-        
-        # 3. Parse using your exact existing rules!
         for concept in data.get("@graph", []):
             if concept.get("owl:deprecated") in (True, "true", "True"):
                 continue
-                
+
             preferred_label = concept.get("skos:prefLabel")
             if isinstance(preferred_label, dict):
                 if preferred_label.get("@language") != "en":
                     continue
                 preferred_label = preferred_label.get("@value")
-                
+
             if isinstance(preferred_label, str) and preferred_label.strip():
                 labels.add(preferred_label.strip())
-        
+
         if not labels:
             return None, f"Local SeaVoX {collection_id} file contains no valid labels."
-            
-        # Freeze and cache it
+
         frozen_labels = frozenset(labels)
-        _SEAVOX_CACHE[collection_id] = frozen_labels
+        _SEAVOX_CACHE[collection_id] = (mtime_ns, frozen_labels)
         return frozen_labels, None
-        
+
     except FileNotFoundError:
-        return None, f"Local vocabulary file for {collection_id} is missing. Please run update_vocabularies.py."
+        return None, f"Local vocabulary file for {collection_id} is missing. Run portal_core.refresh_vocabularies."
     except Exception as e:
         return None, f"Error reading local {collection_id} file: {e}"
 
@@ -4521,7 +4518,7 @@ def _seavox_vocabulary_value_problem(
     )]
 
 
-_SEAVOX_C19_SPATIAL_CACHE: Optional[list[dict]] = None
+_SEAVOX_C19_SPATIAL_CACHE: Optional[tuple[Optional[int], list[dict]]] = None
 
 
 def _normalize_lon_180(lon: float) -> float:
@@ -4583,13 +4580,18 @@ def _lon_contains(
 def _get_seavox_c19_spatial_nodes() -> list[dict]:
     """Load and cache C19 concepts that embed Spatial_Coverage bounding boxes."""
     global _SEAVOX_C19_SPATIAL_CACHE
-    if _SEAVOX_C19_SPATIAL_CACHE is not None:
-        return _SEAVOX_C19_SPATIAL_CACHE
+    assets_dir = os.path.join(os.path.dirname(__file__), "..", "assets")
+    json_path = resolve_vocabulary_path("seavox_C19.json", fallback_dir=assets_dir)
+    mtime_ns = get_file_mtime_ns(json_path)
+
+    if (
+        isinstance(_SEAVOX_C19_SPATIAL_CACHE, tuple)
+        and _SEAVOX_C19_SPATIAL_CACHE[0] == mtime_ns
+    ):
+        return _SEAVOX_C19_SPATIAL_CACHE[1]
 
     nodes: list[dict] = []
     try:
-        current_dir = os.path.dirname(__file__)
-        json_path = os.path.join(current_dir, "..", "assets", "seavox_C19.json")
         with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
@@ -4646,7 +4648,7 @@ def _get_seavox_c19_spatial_nodes() -> list[dict]:
     except Exception:
         nodes = []
 
-    _SEAVOX_C19_SPATIAL_CACHE = nodes
+    _SEAVOX_C19_SPATIAL_CACHE = (mtime_ns, nodes)
     return nodes
 
 
@@ -4792,31 +4794,28 @@ _THREDDS_CACHE = None
 
 def _get_thredds_site_codes() -> set[str]:
     global _THREDDS_CACHE
-    
-    if _THREDDS_CACHE is not None:
-        return _THREDDS_CACHE
+    assets_dir = os.path.join(os.path.dirname(__file__), "..", "assets")
+    xml_path = resolve_vocabulary_path("thredds_catalog.xml", fallback_dir=assets_dir)
+    mtime_ns = get_file_mtime_ns(xml_path)
+
+    if isinstance(_THREDDS_CACHE, tuple) and _THREDDS_CACHE[0] == mtime_ns:
+        return _THREDDS_CACHE[1]
 
     try:
-        current_dir = os.path.dirname(__file__)
-        xml_path = os.path.join(current_dir, "..", "assets", "thredds_catalog.xml")
-        
         tree = ET.parse(xml_path)
         root = tree.getroot()
-        
+
         sites = set()
-        # Iterate through all elements ignoring namespaces
         for elem in root.iter():
             if elem.tag.endswith('catalogRef') or elem.tag.endswith('dataset'):
-                # Grab anything that acts like a name or title
                 for attr_key, attr_val in elem.attrib.items():
                     if attr_key.endswith('title') or attr_key == 'name':
-                        # Ignore the root catalog itself
                         if attr_val not in ("DATA", "catalog.xml", "oceansites", ""):
-                            sites.add(attr_val.upper()) # Upper case for safe comparison
-                            
-        _THREDDS_CACHE = sites
+                            sites.add(attr_val.upper())
+
+        _THREDDS_CACHE = (mtime_ns, sites)
         return sites
-        
+
     except Exception as e:
         print(f"THREDDS LOCAL READ ERROR: {e}")
         return set()
@@ -4825,21 +4824,21 @@ _CF_CACHE = None
 
 def _get_cf_standard_names() -> dict:
     global _CF_CACHE
-
-    if _CF_CACHE is not None:
-        return _CF_CACHE
-
     assets_dir = os.path.join(os.path.dirname(__file__), "..", "assets")
-    json_path = os.path.join(assets_dir, "cf_standard_names.json")
-    xml_path = os.path.join(assets_dir, "cf-standard-name-table.xml")
+    json_path = resolve_vocabulary_path("cf_standard_names.json", fallback_dir=assets_dir)
+    xml_path = resolve_vocabulary_path("cf-standard-name-table.xml", fallback_dir=assets_dir)
+    mtime_ns = get_file_mtime_ns(json_path) or get_file_mtime_ns(xml_path)
+
+    if isinstance(_CF_CACHE, tuple) and _CF_CACHE[0] == mtime_ns:
+        return _CF_CACHE[1]
 
     try:
-        if os.path.exists(json_path):
+        if json_path.is_file():
             with open(json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                _CF_CACHE = data
-                return _CF_CACHE
+                _CF_CACHE = (mtime_ns, data)
+                return data
 
         cf_dict = {}
         tree = ET.parse(xml_path)
@@ -4857,12 +4856,11 @@ def _get_cf_standard_names() -> dict:
             if alias_name and target_name and target_name in cf_dict:
                 cf_dict[alias_name] = cf_dict[target_name]
 
-        _CF_CACHE = cf_dict
-        return _CF_CACHE
+        _CF_CACHE = (mtime_ns, cf_dict)
+        return cf_dict
     except Exception as e:
         print(f"CF LOCAL READ ERROR: {e}")
-        _CF_CACHE = {}
-        return _CF_CACHE
+        return {}
 
 def _data_variable_name_problems(name: str, var: dict) -> list[Problem]:
     """Validates standard_name, long_name, and Parameter code mappings for Data Variables."""

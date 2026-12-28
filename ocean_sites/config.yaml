@@ -100,3 +100,40 @@ submission_archives:
       disabled_pubkeys:
         - "rsa-sha2-512"
         - "rsa-sha2-256"
+
+# ====================================================================================
+# CONTROLLED VOCABULARIES (refreshed by Celery Beat into ../mount/vocabularies/)
+# ====================================================================================
+vocabulary_refresh_hours: 168  # weekly
+
+vocabularies:
+  - filename: "cf-standard-name-table.xml"
+    url: "https://cfconventions.org/Data/cf-standard-names/current/src/cf-standard-name-table.xml"
+    timeout: 60
+    post_process: "cf_standard_names"
+    output_filename: "cf_standard_names.json"
+    remove_source: true
+
+  - filename: "seavox_C19.json"
+    url: "https://vocab.nerc.ac.uk/collection/C19/current/?_profile=nvs&_mediatype=application/ld+json"
+    timeout: 30
+
+  - filename: "seavox_L06.json"
+    url: "https://vocab.nerc.ac.uk/collection/L06/current/?_profile=nvs&_mediatype=application/ld+json"
+    timeout: 30
+
+  - filename: "seavox_L22.json"
+    url: "https://vocab.nerc.ac.uk/collection/L22/current/?_profile=nvs&_mediatype=application/ld+json"
+    timeout: 60
+    post_process: "seavox_collection"
+    collection_id: "L22"
+
+  - filename: "seavox_C17.json"
+    url: "https://vocab.nerc.ac.uk/collection/C17/current/?_profile=nvs&_mediatype=application/ld+json"
+    timeout: 60
+    post_process: "seavox_collection"
+    collection_id: "C17"
+
+  - filename: "thredds_catalog.xml"
+    url: "https://dods.ndbc.noaa.gov/thredds/catalog/data/oceansites/DATA/catalog.xml"
+    timeout: 30
