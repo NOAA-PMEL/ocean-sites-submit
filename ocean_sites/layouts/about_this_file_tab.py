@@ -8,45 +8,8 @@ from portal_core.constants import (
     _BORDER_COLOR,
 )
 from ocean_sites.models.ocean_sites import DataMode, DataType, FormatVersion
+from portal_core.layouts import diff_badge_children, diff_badge_style
 
-_DIFF_BADGE_COLORS = {
-    'changed': '#f7b44f',
-    'added': '#38d9a9',
-    'removed': '#f76f6f'
-}
-
-_BADGE_TOOLTIP_STYLE = {
-    'position': 'absolute', 'bottom': '130%', 'left': '0',
-    'backgroundColor': '#181818', 'border': '1px solid #444',
-    'borderRadius': '5px', 'padding': '6px 9px', 'fontSize': '10.5px',
-    'whiteSpace': 'nowrap', 'display': 'none',
-    'boxShadow': '0 6px 16px rgba(0,0,0,.5)', 'zIndex': '999',
-    'fontFamily': 'monospace', 'color': '#ccc',
-    'fontWeight': '400', 'textTransform': 'none', 'letterSpacing': 'normal'
-}
-
-def diff_badge_style(kind: str) -> dict:
-    """Visible pill style for a changed/added/removed badge"""
-    color = _DIFF_BADGE_COLORS[kind]
-    return {
-        'display': 'inline-flex', 'alignItems': 'center',
-        'position': 'relative', 'cursor': 'help', 'flexShrink': '0',
-        'fontSize': '8.5px', 'fontWeight': '700',
-        'textTransform': 'uppercase', 'letterSpacing': '.06em',
-        'padding': '1px 6px', 'borderRadius': '3px', 'lineHeight': '1.5',
-        'color': color,
-        'backgroundColor': f'{color}1f',
-        'border': f'1px solid {color}40'
-    }
-
-def diff_badge_children(kind: str, tooltip_text: str = None) -> list:
-    """Badge label text plus (optionally) the hover tooltip nest inside."""
-    children = [kind]
-    if tooltip_text:
-        children.append(
-            html.Span(tooltip_text, className='nc-field-tooltip', style=_BADGE_TOOLTIP_STYLE)
-        )
-    return children
 # ---------------------------------------------------------------------------
 # Helper: the blue left-border note that explains the netCDF connection.
 # Sits at the top of any panel whose fields map directly to global attributes.
