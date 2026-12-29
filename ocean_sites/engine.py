@@ -2,11 +2,52 @@ from portal_core.engine import NetcdfPortalEngine
 from ocean_sites.models import DataMode, DataType, FormatVersion, VarType
 from ocean_sites.utils.netcdf_parser import OceanSitesNetcdfParser
 from ocean_sites.utils.variable_types import (
+    OCEAN_SITES_EXTRA_VARIABLE_ROLES,
     VAR_TYPE_COLORS,
     collect_instrument_variable_names,
     infer_special_variable_type,
 )
 from dash import dcc
+
+OCEAN_SITES_GLOBAL_ATTRIBUTE_FIELDS = (
+    {"field": "site_code", "label": "Site code", "placeholder": "e.g. PAPA", "row": 1},
+    {"field": "platform_code", "label": "Platform code", "placeholder": "e.g. PAPA", "row": 1},
+    {
+        "field": "data_mode",
+        "label": "Data mode",
+        "kind": "dropdown",
+        "options": [{"label": m.label, "value": m.value} for m in DataMode],
+        "row": 2,
+    },
+    {
+        "field": "data_type",
+        "label": "Data type",
+        "kind": "dropdown",
+        "options": [{"label": t.value, "value": t.value} for t in DataType],
+        "row": 2,
+    },
+    {
+        "field": "format_version",
+        "label": "Format version",
+        "kind": "dropdown",
+        "options": [{"label": v.value, "value": v.value} for v in FormatVersion],
+        "row": 2,
+    },
+    {
+        "field": "update_interval",
+        "label": "Update interval",
+        "placeholder": "ISO 8601 duration or 'void'",
+        "row": 3,
+    },
+    {
+        "field": "date_created",
+        "label": "Date created",
+        "placeholder": "e.g. 2016-10-11T19:19:21Z",
+        "monospace": True,
+        "row": 3,
+    },
+)
+
 
 class Engine(NetcdfPortalEngine):
 
@@ -23,7 +64,11 @@ class Engine(NetcdfPortalEngine):
         "update_interval",
     )
 
+    global_attribute_section_title = "Identification"
+    global_attribute_fields = OCEAN_SITES_GLOBAL_ATTRIBUTE_FIELDS
+
     variable_role_colors = VAR_TYPE_COLORS
+    extra_variable_roles = OCEAN_SITES_EXTRA_VARIABLE_ROLES
 
     global_attr_enum_fields = {
         "data_mode": DataMode,
@@ -43,27 +88,9 @@ class Engine(NetcdfPortalEngine):
             for name in collect_instrument_variable_names(variables)
         }
 
-    def metadata_tabs(self):
-        return [
-            {"id": "about_this_file", "label": "Global Attributes", "icon": "🗃️"},
-            {"id": "data_variables", "label": "Variables", "icon": "🏷️"},
-        ]
-
-    def metadata_tabs(self):
-        return [
-            {"id": "about_this_file", "label": "Global Attributes", "icon":"🗃️"},
-            {"id": "data_variables", "label": "Variables", "icon": "🏷️"}
-        ]
-
     def app_stores(self):
         return [
-            dcc.Store(id='parsed-data-store'), # can be used to store any parsed data 
-            dcc.Store(id='metadata-load-signal-store'), # Used to load and render metatadata from db upon metadata modal opening,=.
-            dcc.Store(id='edited-parsed-data-store'), # used to store edited metadata (from the og parsed data). 
-            dcc.Store(id='original-parsed-data-store'), # used to pull in the original metadata to make comparisons to updated metadata
-            dcc.Store(id='metadata-diff-store'), # For storing the difference between the uploaded metadata and what's been edited
-            dcc.Store(id='metadata-problems-store', data=[]), # Used to store validation problems in the metadata
-            dcc.Store(id='metadata-validation-mode', data={}),
+            *self.netcdf_app_stores(),
             dcc.Store(id='ocean-sites-download-nc-store'),
             dcc.Download(id='ocean-sites-nc-download'),
             dcc.Store(id='ocean-sites-pending-export-store'),
@@ -74,63 +101,26 @@ class Engine(NetcdfPortalEngine):
                 disabled=True,
             ),
         ]
-        
-    def apply_carryover_edits(
-        self, submission_id: str, matched_edits: dict
-    ) -> tuple[dict, dict, list[dict]] | None:
-        from sqlalchemy.orm import Session
-        from portal_core.constants import postgres_engine
-        from portal_core.utils import get_data_files, app_logger as log
-        from portal_core.utils.carryover import apply_matching_edits
-        from ocean_sites.utils import (
-            load_ocean_sites_metadata,
-            load_original_ocean_sites_metadata,
-            save_all_ocean_sites_metadata,
-            validate_metadata,
+
+    def validate_metadata(
+        self,
+        current: dict,
+        original: dict | None = None,
+        *,
+        global_extra_keys: list[str] | None = None,
+        filename: str | None = None,
+    ) -> list[dict]:
+        from ocean_sites.utils import validate_metadata
+        return validate_metadata(
+            current,
+            original,
+            global_extra_keys=global_extra_keys,
+            filename=filename,
         )
-        from ocean_sites.callbacks.save_callbacks import (
-            _check_submission_ownership,
-            _persist_and_refresh_validation_counts,
-        )
+
+    def enqueue_post_save_export(self, submission_id: str) -> None:
         from ocean_sites.tasks import export_submission_bundle_task
-
-        _check_submission_ownership(submission_id, require_editable=False)
-
-        df_data = get_data_files(submission_id, "data")
-        filename = df_data.iloc[-1]["filename"] if not df_data.empty else None
-
-        with Session(postgres_engine) as session:
-            current = load_ocean_sites_metadata(session, submission_id)
-            og = load_original_ocean_sites_metadata(session, submission_id)
-            if not current or not og:
-                return None
-
-            merged = apply_matching_edits(current, matched_edits)
-            save_all_ocean_sites_metadata(
-                session=session,
-                submission_id=submission_id,
-                netcdf_metadata_dict=merged,
-                is_new_upload=False,
-            )
-
-        merged["_submission_id"] = submission_id
-        merged["_filename"] = filename
-        og["_submission_id"] = submission_id
-        og["_filename"] = filename
-
-        problems = validate_metadata(merged, og, filename=filename)
-        grid_rows = _persist_and_refresh_validation_counts(submission_id, problems)
-
-        try:
-            export_submission_bundle_task.delay(submission_id=str(submission_id))
-        except Exception:
-            log.exception(
-                "Failed to enqueue export_submission_bundle_task after carryover for submission_id=%s",
-                submission_id,
-            )
-
-        load_signal = {**merged, "_original_dict": og}
-        return merged, load_signal, grid_rows
+        export_submission_bundle_task.delay(submission_id=str(submission_id))
 
     def prepare_archive_delivery(
         self,

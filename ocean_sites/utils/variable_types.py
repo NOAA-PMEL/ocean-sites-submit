@@ -1,13 +1,75 @@
 from typing import Optional
 import numpy as np
 
+OCEAN_SITES_EXTRA_VARIABLE_ROLES: dict[str, dict] = {
+    "qc": {
+        "label": "QC",
+        "color": "#f7b44f",
+        "fields": [
+            {"field": "long_name", "label": "Long name", "placeholder": "Descriptive name"},
+            {
+                "field": "flag_values",
+                "label": "Flag values",
+                "placeholder": "e.g. 0b, 1b, 2b, 3b, 4b, 7b, 8b, 9b",
+                "monospace": True,
+                "span": 3,
+            },
+            {
+                "field": "flag_meanings",
+                "label": "Flag meanings",
+                "placeholder": "e.g. unknown good_data probably_good_data potentially_correctable_bad_data bad_data nominal_value interpolated_value missing_value",
+                "monospace": True,
+                "span": 3,
+            },
+        ],
+        "persisted_fields": ("long_name", "_FillValue", "flag_values", "flag_meanings"),
+    },
+    "dm": {
+        "label": "DM",
+        "color": "#63a6ff",
+        "fields": [
+            {"field": "long_name", "label": "Long name", "placeholder": "Descriptive name"},
+            {
+                "field": "flag_values",
+                "label": "Flag values",
+                "placeholder": "R, P, D",
+                "monospace": True,
+                "span": 3,
+            },
+            {
+                "field": "flag_meanings",
+                "label": "Flag meanings",
+                "placeholder": "real-time provisional delayed-mode",
+                "monospace": True,
+                "span": 3,
+            },
+        ],
+        "persisted_fields": ("long_name", "flag_values", "flag_meanings"),
+    },
+    "uncertainty": {
+        "label": "Uncertainty",
+        "color": "#f472b6",
+        "fields": [
+            {"field": "long_name", "label": "Long name", "placeholder": "Descriptive name"},
+            {"field": "units", "label": "Units", "placeholder": "Must match the paired data variable"},
+            {"field": "_FillValue", "label": "Fill value", "placeholder": "NetCDF Float fill value", "monospace": True},
+        ],
+        "persisted_fields": ("long_name", "units", "_FillValue"),
+    },
+    "instrument": {
+        "label": "Instrument",
+        "color": "#cbd5e1",
+        "fields": [
+            {"field": "long_name", "label": "Long name", "placeholder": "Descriptive name", "span": 3},
+        ],
+        "persisted_fields": ("long_name",),
+    },
+}
+
 VAR_TYPE_COLORS: dict[str, str] = {
     "data": "#b968e0",        # Purple (Data)
     "coordinate": "#38d9a9",  # Teal (Coord)
-    "qc": "#f7b44f",          # Amber (QC)
-    "dm": "#63a6ff",          # Blue (DM)
-    "uncertainty": "#f472b6", # Pink (Uncertainty)
-    "instrument": "#cbd5e1",  # Slate (Instrument)
+    **{role: cfg["color"] for role, cfg in OCEAN_SITES_EXTRA_VARIABLE_ROLES.items()},
 }
 
 def _split_attr_refs(raw_val) -> list[str]:
