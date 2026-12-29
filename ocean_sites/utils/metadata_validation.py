@@ -57,10 +57,8 @@ from ocean_sites.models import (
     NetcdfUncertaintyVariableSchema,
     NetcdfInstrumentVariableSchema,
 )
-from ocean_sites.utils.metadata_diff import (
-    _coerce_enum,
-    GLOBAL_ATTR_ENUM_FIELDS,
-)
+from ocean_sites.models import GLOBAL_ATTR_ENUM_FIELDS
+from portal_core.utils.metadata_diff import _coerce_enum
 from ocean_sites.utils.variable_types import collect_instrument_variable_names
 from portal_core.utils.vocabularies import get_file_mtime_ns, resolve_vocabulary_path
 
@@ -395,7 +393,15 @@ def _labels_for(model) -> dict:
         for c in model.__table__.columns
     }
 
-_GLOBAL_LABELS = _labels_for(NetcdfGlobalAttributes)
+_OCEAN_SITES_GLOBAL_LABELS = {
+    "site_code": "Site Code",
+    "platform_code": "Platform Code",
+    "data_mode": "Data Mode",
+    "data_type": "Data Type",
+    "format_version": "Format Version",
+    "update_interval": "Update Interval",
+}
+_GLOBAL_LABELS = {**_labels_for(NetcdfGlobalAttributes), **_OCEAN_SITES_GLOBAL_LABELS}
 _VARIABLE_LABELS = _labels_for(NetcdfVariable)
 _GLOBAL_FIELDS = set(_GLOBAL_LABELS)
 _VARIABLE_FIELDS = set(_VARIABLE_LABELS)

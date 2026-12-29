@@ -21,7 +21,7 @@ from ocean_sites.utils import (
 from ocean_sites.layouts import(
     build_ledger_children,
 )
-from ocean_sites.layouts.modal_header import build_modal_filename_badge
+from portal_core.layouts.modal_header import build_modal_filename_badge
 from ocean_sites.utils.utils import _sanitize_for_json
 from ocean_sites.tasks import export_submission_bundle_task
 from portal_core.constants import (
@@ -30,7 +30,7 @@ from portal_core.constants import (
     UPLOAD_DIRECTORY,
     postgres_engine,
 )
-from ocean_sites.models.ocean_sites import NetcdfGlobalAttributes
+from portal_core.models import NetcdfGlobalAttributes
 from portal_core.models import Submission
 from portal_core.utils import (
     get_oads_metadata_id,

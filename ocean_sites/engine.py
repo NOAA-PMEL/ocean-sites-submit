@@ -1,29 +1,59 @@
-from portal_core.engine import PortalEngine
-from ocean_sites.layouts import changes_bar, modal_header
-from ocean_sites.utils.variable_types import get_dataset_var_colors
+from portal_core.engine import NetcdfPortalEngine
+from ocean_sites.models import DataMode, DataType, FormatVersion, VarType
+from ocean_sites.utils.netcdf_parser import OceanSitesNetcdfParser
+from ocean_sites.utils.variable_types import (
+    VAR_TYPE_COLORS,
+    collect_instrument_variable_names,
+    infer_special_variable_type,
+)
 from dash import dcc
 
-class Engine(PortalEngine):
+class Engine(NetcdfPortalEngine):
 
     name = "ocean_sites"
+    parser_class = OceanSitesNetcdfParser
+
+    # First-class OceanSITES global attributes stored in portal_global_attrs JSONB.
+    global_attr_fields = (
+        "site_code",
+        "platform_code",
+        "data_mode",
+        "data_type",
+        "format_version",
+        "update_interval",
+    )
+
+    variable_role_colors = VAR_TYPE_COLORS
+
+    global_attr_enum_fields = {
+        "data_mode": DataMode,
+        "data_type": DataType,
+        "format_version": FormatVersion,
+    }
+    variable_enum_fields = {
+        "var_type": VarType,
+    }
+
+    def infer_variable_type(self, name: str):
+        return infer_special_variable_type(name)
+
+    def collect_special_variables(self, variables: list[dict]) -> dict[str, str]:
+        return {
+            name: "instrument"
+            for name in collect_instrument_variable_names(variables)
+        }
+
+    def metadata_tabs(self):
+        return [
+            {"id": "about_this_file", "label": "Global Attributes", "icon": "🗃️"},
+            {"id": "data_variables", "label": "Variables", "icon": "🏷️"},
+        ]
 
     def metadata_tabs(self):
         return [
             {"id": "about_this_file", "label": "Global Attributes", "icon":"🗃️"},
             {"id": "data_variables", "label": "Variables", "icon": "🏷️"}
         ]
-
-    def modal_header_extras(self):
-        return [modal_header.create_modal_filename_badge()]
-
-    def modal_after_header(self):
-        return [changes_bar.create_changes_bar(), changes_bar.create_changes_ledger()]
-
-    def sidebar_tab_extras(self, tab):
-        return [changes_bar.create_tab_count_badge(tab)]
-
-    def preview_var_colors(self, filepath: str) -> dict[str, str]:
-        return get_dataset_var_colors(filepath)
 
     def app_stores(self):
         return [

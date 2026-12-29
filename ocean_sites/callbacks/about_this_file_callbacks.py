@@ -19,7 +19,8 @@ from ocean_sites.utils import (
     validate_metadata,
     build_metadata_diff
     )
-from ocean_sites.utils.metadata_diff import GLOBAL_ATTR_ENUM_FIELDS, _coerce_enum
+from ocean_sites.models import GLOBAL_ATTR_ENUM_FIELDS
+from portal_core.utils.metadata_diff import _coerce_enum
 from portal_core.utils import app_logger as log
 
 def register_callbacks(app):
