@@ -7,7 +7,6 @@ from ocean_sites.utils.variable_types import (
     collect_instrument_variable_names,
     infer_special_variable_type,
 )
-from dash import dcc
 
 OCEAN_SITES_GLOBAL_ATTRIBUTE_FIELDS = (
     {"field": "site_code", "label": "Site code", "placeholder": "e.g. PAPA", "row": 1},
@@ -87,20 +86,6 @@ class Engine(NetcdfPortalEngine):
             name: "instrument"
             for name in collect_instrument_variable_names(variables)
         }
-
-    def app_stores(self):
-        return [
-            *self.netcdf_app_stores(),
-            dcc.Store(id='ocean-sites-download-nc-store'),
-            dcc.Download(id='ocean-sites-nc-download'),
-            dcc.Store(id='ocean-sites-pending-export-store'),
-            dcc.Interval(
-                id='ocean-sites-export-poll-interval',
-                interval=1500,
-                n_intervals=0,
-                disabled=True,
-            ),
-        ]
 
     def validate_metadata(
         self,
