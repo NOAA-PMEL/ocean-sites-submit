@@ -87,21 +87,15 @@ class Engine(NetcdfPortalEngine):
             for name in collect_instrument_variable_names(variables)
         }
 
-    def validate_metadata(
-        self,
-        current: dict,
-        original: dict | None = None,
-        *,
-        global_extra_keys: list[str] | None = None,
-        filename: str | None = None,
-    ) -> list[dict]:
-        from ocean_sites.utils import validate_metadata
-        return validate_metadata(
-            current,
-            original,
-            global_extra_keys=global_extra_keys,
-            filename=filename,
-        )
+    default_validation_frameworks = ("cf", "ocean-sites")
+
+    def validation_frameworks_registry(self) -> dict:
+        from ocean_sites.utils import validate_metadata as validate_os_metadata
+
+        registry = super().validation_frameworks_registry()
+        registry["ocean-sites"] = validate_os_metadata
+        registry["oceansites"] = validate_os_metadata
+        return registry
 
     def enqueue_post_save_export(self, submission_id: str) -> None:
         from ocean_sites.tasks import export_submission_bundle_task
