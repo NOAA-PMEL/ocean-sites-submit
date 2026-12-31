@@ -142,3 +142,24 @@ vocabularies:
   - filename: "thredds_catalog.xml"
     url: "https://dods.ndbc.noaa.gov/thredds/catalog/data/oceansites/DATA/catalog.xml"
     timeout: 30
+
+# ====================================================================================
+# AUTHENTICATION SET UP
+# ====================================================================================
+# Flip allow_local_auth -> false and enabled -> true once npkc cert & env vars are active
+allow_local_auth: true
+
+auth_providers:
+  - id: "login-gov"
+    label: "Continue with Login.gov"
+    type: "oidc"
+    enabled: false
+    client_id_env: "KEYCLOAK_CLIENT_ID"
+    client_secret_env: "KEYCLOAK_CLIENT_SECRET"
+    metadata_url_env: "KEYCLOAK_METADATA_URL"
+    scope: "openid email profile"
+    pkce: true
+    rp_logout: true
+    require_verified_email: true
+    authorize_params:
+      kc_idp_hint: "login-dot-gov"
